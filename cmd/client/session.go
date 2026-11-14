@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"mygotunnel/internal/config"
+	"mygotunnel/internal/handshake"
 	"mygotunnel/internal/preconnect"
 	"mygotunnel/internal/tunnel"
 	"mygotunnel/internal/utlsconn"
 	"net"
+	"syscall"
 	"time"
 )
 
@@ -22,7 +24,13 @@ type remoteSession struct {
 	Reader                *bufio.Reader
 	Dial                  utlsconn.DialTimings
 	ControlDuration       time.Duration
+	HandshakeWait         time.Duration
 	PoolAcquireDuration   time.Duration
+	PoolEntryAge          time.Duration
+	PoolFallbackReason    string
+	PoolFallbackStage     string
+	PoolLocalAddr         string
+	PoolRemoteAddr        string
 	AckDuration           time.Duration
 	PoolHit, PoolFallback bool
 	Stage                 string
@@ -52,13 +60,29 @@ func openRemoteCommand(ctx context.Context, cfg *config.ClientConfig, target str
 		if entry != nil {
 			session.Stage = "connect"
 			session.PoolHit = true
-			stop := context.AfterFunc(ctx, func() { closeUnusedRemote(entry.Conn) })
-			defer stop()
+			session.PoolEntryAge = entry.ReadyAge()
+			if addr := entry.Conn.LocalAddr(); addr != nil {
+				session.PoolLocalAddr = addr.String()
+			}
+			if addr := entry.Conn.RemoteAddr(); addr != nil {
+				session.PoolRemoteAddr = addr.String()
+			}
+			interrupted := make(chan struct{})
+			stop := context.AfterFunc(ctx, func() {
+				closeUnusedRemote(entry.Conn)
+				close(interrupted)
+			})
 			start = time.Now()
 			response, exchangeErr := exchangePrepared(ctx, entry, target, udp, session)
 			err = exchangeErr
 			session.ControlDuration = time.Since(start)
-			stop()
+			if !stop() {
+				<-interrupted
+			}
+			if contextErr := ctx.Err(); contextErr != nil {
+				closeUnusedRemote(entry.Conn)
+				return session, contextErr
+			}
 			if err == nil && response == "OK" {
 				session.Conn = entry.Conn
 				session.Reader = entry.Reader
@@ -84,24 +108,53 @@ func openRemoteCommand(ctx context.Context, cfg *config.ClientConfig, target str
 			// application payload has been sent. Never retry explicit target rejection.
 			session.PoolHit = false
 			session.PoolFallback = true
+			session.PoolFallbackStage = session.Stage
+			session.PoolFallbackReason = preparedFailureReason(session.Stage, err)
 			pool.RecordFallback()
 		}
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, remoteDialTimeout)
+	session.Stage = "handshake_queue"
+	scheduler := cfg.HandshakeScheduler
+	if scheduler == nil {
+		scheduler = handshake.FromContext(ctx)
+	}
+	release, wait, gateErr := scheduler.Acquire(dialCtx, false)
+	session.HandshakeWait = wait
+	if gateErr != nil {
+		cancel()
+		return session, gateErr
+	}
+	defer release()
 	conn, timings, err := utlsconn.DialWithOptions(dialCtx, cfg.RemoteAddr, cfg.SNI, cfg.CertificateFingerprint, utlsconn.Options{SessionCache: cfg.TLSSessionCache})
 	cancel()
 	session.Dial = timings
 	session.Stage = timings.Stage
 	if err != nil {
+		if contextErr := ctx.Err(); contextErr != nil {
+			return session, contextErr
+		}
 		return session, fmt.Errorf("dial remote: %w", err)
 	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		closeUnusedRemote(conn)
+		close(interrupted)
+	})
 	defer func() {
+		// stop does not join a callback already running. Ownership cannot pass
+		// to relay until the cancellation closer has either stopped or exited.
+		if !stop() {
+			<-interrupted
+		}
+		if contextErr := ctx.Err(); contextErr != nil {
+			err = contextErr
+		}
 		if err != nil {
+			session.Conn, session.Reader = nil, nil
 			closeUnusedRemote(conn)
 		}
 	}()
-	stop := context.AfterFunc(ctx, func() { closeUnusedRemote(conn) })
-	defer stop()
 	session.Stage = "control"
 	if err = conn.SetDeadline(controlDeadline(ctx)); err != nil {
 		return session, err
@@ -125,6 +178,7 @@ func openRemoteCommand(ctx context.Context, cfg *config.ClientConfig, target str
 	if response != "OK" {
 		return session, errAuthRejected
 	}
+	release()
 	// The server starts its CONNECT budget after AUTH. Reserve final reply time
 	// from the same phase boundary instead of consuming it during authentication.
 	if err = conn.SetDeadline(controlDeadline(ctx)); err != nil {
@@ -201,6 +255,30 @@ func preparedTransportFailure(err error) bool {
 	var network net.Error
 	return errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || errors.As(err, &network)
+}
+
+// Keep fallback evidence finite and free of wire content or credential-bearing
+// errors. This describes the failed unused connection, not the new attempt.
+func preparedFailureReason(stage string, err error) string {
+	var network net.Error
+	if errors.As(err, &network) && network.Timeout() {
+		if stage == "ack" {
+			return "ack_timeout"
+		}
+		return "timeout"
+	}
+	switch {
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "truncated"
+	case errors.Is(err, io.EOF):
+		return "eof"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "reset"
+	case errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe):
+		return "closed"
+	default:
+		return "transport"
+	}
 }
 
 // No application payload has been sent on a failed setup connection. Close the

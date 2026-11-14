@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mygotunnel/internal/config"
+	"mygotunnel/internal/handshake"
 	"mygotunnel/internal/tunnel"
 )
 
@@ -217,6 +218,7 @@ func TestPrepareACKLegacyFallbackCacheIsScopedToFactory(t *testing.T) {
 				_, err := io.WriteString(conn, "READY\n")
 				return err
 			})
+			cfg.HandshakeScheduler = handshake.New(handshake.Defaults())
 			factory := NewPreparer(cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -231,6 +233,11 @@ func TestPrepareACKLegacyFallbackCacheIsScopedToFactory(t *testing.T) {
 				}
 			}
 			server.checkCommands(t, "PREPARE ACK", "PREPARE", "PREPARE", "PREPARE ACK", "PREPARE")
+			// Capability fallback opens a second socket. It must acquire its own
+			// permit instead of bypassing pacing under the original acquisition.
+			if stats := cfg.HandshakeScheduler.Stats(); stats.Background != 5 || stats.Active != 0 || stats.Waiting != 0 {
+				t.Fatal("legacy socket retries bypassed the handshake scheduler", stats)
+			}
 		})
 	}
 }

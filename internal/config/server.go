@@ -15,6 +15,7 @@ type PreviousToken struct {
 
 type ServerConfig struct {
 	UDPQueueConfig
+	DNSRecoveryConfig
 	ListenAddr         string          `json:"listen_addr"`
 	AuthToken          string          `json:"auth_token"`
 	PreviousAuthTokens []PreviousToken `json:"previous_auth_tokens,omitempty"`
@@ -64,6 +65,9 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 		return nil, err
 	}
 	if err := cfg.HTTPS.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.DNSRecoveryConfig.Validate(); err != nil {
 		return nil, err
 	}
 

@@ -2,6 +2,8 @@
 
 HTTPS 入口与认证前失败处理见 [设计文档](docs/https-entry-design.md)。
 
+`feat/alpha-utls-connection-code` 对应 51080 入口；本轮握手调度、稀疏需求预连接、DNS 恢复、UDP 广告地址和公平队列说明见 [alpha 51080 优化记录](docs/alpha-51080-optimizations.md)。该分支继续使用 TLS/TCP 承载 TCP 和 UDP，不包含 LA 分支的 QUIC 路径。
+
 ## 可选 HTTPS 网页入口
 
 服务端配置增加以下字段即可启用同端口网页回退，无需更改客户端或连接码：
@@ -135,11 +137,17 @@ UDP 结束日志新增 `udp_termination_scope`：`control` 为本地 SOCKS TCP �
 
 中继端口范围两端均为0/缺省时由系统分配；指定时必须同设，端口范围为1～65535，最多1024个端口。每个 association 占一个端口；范围耗尽则拒绝新 association。服务会在范围内选择空闲端口，不修改防火墙或路由器规则，需要按部署拓扑放行对应 UDP 端口。
 
+SOCKS5 入口经过公网端口转发时，可增加客户端本地配置 `"udp_advertise_host": "relay.example.invalid"`，并显式配置上述 UDP 端口范围。该字段只替换成功回复中的 BND.ADDR，端口仍是实际绑定端口，不改变监听和来源过滤，也不进入连接码。路由器需要把同一公网 UDP 端口范围映射到客户端机器的同号端口；TCP SOCKS 入口的转发规则单独配置。host 仅接受可用 IP 或 ASCII 域名，不带协议、端口、路径或 IPv6 zone；缺省继续返回实际绑定地址。
+
+域名按 SOCKS ATYP=0x03 原样返回，由应用解析；MyGoTunnel 不提前固定其 IP，但不能保证手机应用立即重新解析 DDNS，也不强制 IPv4 优先。NAT 模式仍只允许 TCP 对端 IP 并固定合法首包端点；广告地址不会放宽来源限制，TCP/UDP 经不同出口或被路由器改写来源 IP 时仍可能被拒绝。
+
 出错目标 socket 在短退避结束后的下一包重建：同一目标连续故障依次退避100、200、400、800、1000ms，最长1秒，期间丢弃报文而不再排队/拨号。首次成功回包清除失败历史；取消和资源拒绝不触发该退避。每会话至多保留256条失败记录，1分钟后回收，不占目标socket名额。空闲目标2分钟后回收（15秒扫描），每会话最多256个目标worker，退出中的worker也占名额。各目标独立解析和发送，慢目标不会阻塞其他目标的分发；域名初始化并发最多16，数字IP不占DNS名额。同一目标初始化期间复用待发送队列，保持该目标的发送顺序。目标拨号（包括等待DNS名额）与写入各受5秒期限约束，断开隧道取消解析、关闭目标socket并等待所有worker。进程取消后，已建立会话继续到grace结束或正常断开。
 
 目标表达到256项时，会先回收已失败或已闲置的项再判断新目标准入，无需等下次15秒扫描；关闭中的worker仍占独立名额，直到全部I/O结束。帧边界EOF才记为正常关闭；长度头已完整到达后，body缺失或被截断（包括预算不足时丢弃body）均记为truncated错误。
 
 客户端出站/入站队列为 256/128 包，服务端收发各 256 包；每队列默认还限制 1 MiB 数据，入队和出队都会丢弃等待满 250 ms 的旧报文，再按容量决定是否接收新包。服务端每目标待发送队列最多 32 包、64 KiB UDP 负载，所有目标待发送队列另共享 1 MiB 负载预算，不能随目标数量无限扩张。目标初始化等待计入队列年龄，转入目标队列不会重置年龄。每批最多刷新 32 个已排队帧，不等待凑批。缓冲写入直接复用 bufio 帧头空间，不再为每个包复制整帧；客户端本地入队、服务端响应入队在容量不足时不复制负载。
+
+客户端上行在原 256 包/字节/年龄总限制内，按 SOCKS 目标地址和端口轮转出队；队列满时，低积压目标可以淘汰最大积压目标的旧包争取准入，同一目标保持剩余包的顺序。结束日志 `request_fair_evictions` 为公平淘汰数，`request_peak_flows` 为同时非空目标峰值；淘汰也进入 `queue_full_drops` 与 `dropped_datagrams`，不可相加。键表和非空流数量有界，过期、拒绝和关闭仍归还原进程资源预算。已经取出的批次、正在写出的帧及 TLS/TCP 重传不能被抢占。
 
 服务端以每关联一个最早到期定时器主动清理目标待发送队列及响应队列；没有新报文或全局缓冲已满时也会回收过期报文，不再等15秒目标扫描。回包在原256包/字节/年龄总上限内按目标轮转；队列满时，低积压目标可淘汰最大积压目标的一包获得准入，单流仍可使用全部槽位。已取出的最多32帧批次和正在进行的TLS写入不能被抢占，TCP重传等待仍存在。结束日志 `response_fair_evictions` 记录公平淘汰，`response_peak_flows` 为队列同时非空目标峰值；`target_backoff_drops/entries` 分别为退避丢包与结束时失败记录数，`target_queue_expiry_sweeps` 为定时/到期通知及压力触发的清理次数。淘汰同时计入 `queue_full_drops` 与 `dropped_responses`，不能相加推算总丢包。
 
@@ -191,6 +199,8 @@ UDP 结束记录首个根因的 `stage` / `close_reason`，包括 udp_control、
 
 目标OK/ERR回复（包括预连接重取setup失败、UDP建立成功）有独立1秒写入预算，即使先前控制读取/目标拨号期限耗尽，也会尝试有界发送，并记录回复写入失败。客户端在AUTH成功后或协商ACK后重新起算目标响应等待，20秒控制预算另留1秒回复余量，仍受整体setup期限限制。
 
+目标拨号失败后，如果错误回复也写失败，服务端只输出一条根 `failed stage=dial`，附 `reply_failed=true` 和 `reply_close_reason`；次生回复错误正文只进入 DEBUG，不再重复增加一次代理失败。清理监测器的错误不覆盖真实拨号根因，另附 `setup_watch_close_reason`。`target_error_code` 为兼容协议错误码，`target_network` 仅根据真实连接或失败地址标注 tcp4/tcp6，DNS 尚未选出地址时保留 tcp；可用时记录 `error_errno`。
+
 ## 日志
 
 日志使用 Go `log/slog`，写到 stderr，默认 `-log-level info -log-format text`。消息保持英文；文本采用紧凑格式，去掉重复的 `time=`、`level=`、`msg=`、`component=`。日期完整，UTC 时间精确到毫秒，启动时输出 `timezone=UTC`；`C` / `S` 分别表示客户端 / 服务端。
@@ -219,20 +229,30 @@ UDP 结束记录首个根因的 `stage` / `close_reason`，包括 udp_control、
 | sauth | socks_auth_duration | RFC 1929 凭据读取、验证及响应，未启用为 0 |
 | sreq | socks_request_duration | 读取并解析 CONNECT/UDP ASSOCIATE 请求 |
 | tcp | tcp_duration | 连接服务端，包含域名解析 |
+| node_dns | node_dns_duration | 客户端解析节点地址，不包含服务端目标 DNS |
+| node_tcp | node_tcp_duration | 客户端节点首次 TCP 地址尝试到拨号返回，包含双栈回退等待 |
 | tls | tls_duration | 客户端 TLS 握手 |
+| hwait | handshake_queue_duration | 新 TLS 连接等待共享握手调度名额，池命中为 0 |
 | take | pool_acquire_duration | 取用备用连接 |
+| pool_age | pool_entry_age | 被取用连接从完成 READY 到本次取用的年龄 |
 | ack | pool_ack_duration | 已协商预连接的命令发送到即时ACK耗时；失败时包含该阶段等待，未协商为0 |
 | ctl | control_duration | 认证/CONNECT 交互，包含等待服务端拨号；回退时包含两次控制尝试 |
 | auth | auth_duration | 服务端认证，包含 TLS 握手；备用连接中此阶段在后台完成 |
 | wait | wait_duration | 服务端 CONNECT 命令读取和准备阶段，不包含备用闲置 |
 | dial | target_dial_duration | 服务端目标拨号，包含目标域名解析 |
-| reply | reply_duration | 服务端成功响应及清理控制期限 |
+| reply | reply_duration | 服务端目标OK/ERR响应写入；成功时包含清理控制期限 |
 | idle | idle_duration | 服务端已认证备用连接的等待时间，单独列出 |
+| foreground | foreground_setup_duration | 服务端当前请求处理耗时；普通连接从进入处理开始，池命中从收到完整命令后开始 |
+| background_auth | background_auth_duration | 池连接先前后台完成的认证耗时，普通连接为 0 |
 | total | setup_duration | 客户端前台总建连时间；服务端建连活动时间，排除 idle，仍包含先前的 auth |
 
 SOCKS 子阶段均包含对端/网络等待，不能当作纯计算耗时；与总 socks 字段的边界有少量本地流程差异。失败时保留已尝试阶段的耗时，未进入的握手子阶段为 0，尚未读取请求则没有 sreq；不会输出用户名、密码或认证报文。TCP 和 UDP 共用这些计时字段，JSON 为整数纳秒。
 
 `pool=hit/miss/fallback` 表示备用命中、普通建连或备用传输失败后普通回退。命中时文本省略已在后台完成的 tcp/tls 字段，JSON 仍保留零值；不是说这些阶段没有 CPU 或网络成本。不同阶段的中位数不能相加当作总耗时中位数，客户端与服务端的 total 也不能直接相加。
+
+`node_dns/node_tcp` 是原 `tcp_duration` 的分项，不与 tcp 再相加，也不为节点解析新增 DNS 重试。`pool_fallback_reason`（text `fallback_reason`）和 `pool_fallback_stage`（text `fallback_stage`）保留失败备用尝试的固定分类，例如 ack_timeout/ack；后续冷拨号不会覆盖它们。`pool_local_addr/pool_remote_addr` 为该备用传输的两端地址，不是目标地址；字段不含原始控制行或凭据。
+
+TCP 转发结束日志增加 `first_up_duration/first_down_duration`（text `first_up/first_down`），表示从进入 relay 到首次有数据可供该方向复制的耗时；没有数据的方向不输出该字段。DEBUG 每方向最多一条 `first_data`，默认 INFO 不增加该事件。它不是 HTTP TTFB、请求 RTT 或成功送达时间，缓冲读取器中预读的数据可能立即触发；保留 `WriterTo/ReaderFrom` 调度和半关闭。
 
 ### 错误与资源状态
 
@@ -240,7 +260,7 @@ SOCKS 子阶段均包含对端/网络等待，不能当作纯计算耗时；与�
 
 转发失败增加 JSON `failure_phase`（text `phase`）：`copy` 为数据复制失败，`half_close` 为 EOF 后发送半关闭失败。ENOTCONN 归类为 `closed`，仍输出 WARN failed，并保留首个失败方向；正常半关闭仍等待反向数据排空。
 
-TCP 转发失败补充 JSON `error_operation/error_endpoint/error_errno/error_local_addr/error_remote_addr`（text `op/endpoint/errno/error_local/error_remote`）。操作为 read/write/close_write/unknown，端点为 application/tunnel/target/unknown；errno 是所在操作系统的数值，仅可用时输出。仅从根错误的既有 net.OpError 及连接地址推断，嵌套 ReadFrom 优先检查内层错误；歧义、无地址或无法识别时明确 unknown。半关闭目的端由调用位置确定。字段定位的是报错 socket，不能直接归因中间线路或应用行为；不包裹读写、不改变 io.Copy 快速路径和半关闭行为。
+TCP 转发失败补充 JSON `error_operation/error_endpoint/error_errno/error_local_addr/error_remote_addr`（text `op/endpoint/errno/error_local/error_remote`）。操作为 read/write/close_write/unknown，端点为 application/tunnel/target/unknown；errno 是所在操作系统的数值，仅可用时输出。仅从根错误的既有 net.OpError 及连接地址推断，嵌套 ReadFrom 优先检查内层错误；歧义、无地址或无法识别时明确 unknown。半关闭目的端由调用位置确定。字段定位的是报错 socket，不能直接归因中间线路或应用行为；错误归因不额外包裹端点，首数据观察另保留 io.Copy 的 WriterTo/ReaderFrom 调度和半关闭行为。
 
 每 30 秒输出一条 stats：`active` 是已接入但尚未退出的连接总数（包含建连、备用和转发），`setup` 是正在占用建连名额的数量，`idle` 是客户端备用池 / 服务端已认证备用数量，斜线后是配置上限。`rejected` 是本次服务进程启动后的准入超限累计数。快照是实时近似值；客户端后台备用连接另由 pool-size 限制，不计入本地 accepted active。超限不逐条刷日志，汇总数用于发现限额问题。stats 定时器在监听流程退出时停止。
 
@@ -277,15 +297,30 @@ JSON 保留标准 time/level/msg/component 和现有长字段名，例如 client
 
 客户端成功建连日志包含 `socks_duration`、`tcp_duration`（包括远端域名解析）、`tls_duration`、`control_duration`（包含服务端目标建连等待）及 `setup_duration`。服务端记录 `auth_duration`（包括 TLS 握手）、`target_dial_duration`（包括目标域名解析）、`connect_duration` 和 `setup_duration`。日志不包含令牌或控制报文。TLS 会话恢复默认关闭；可按下节显式启用，指纹验证和半关闭语义保持原有行为。
 
+客户端普通拨号和后台补池共用握手调度器，默认如下：
+
+| 客户端参数 | 默认值 | 含义 |
+|---|---|---|
+| `-handshake-rate` | 16 | 每秒新建 TLS 尝试额度 |
+| `-handshake-burst` | 8 | 令牌桶突发额度 |
+| `-handshake-concurrency` | 8 | 尚未完成 AUTH 的连接并发上限 |
+| `-handshake-background` | 2 | 其中后台准备连接的并发上限 |
+| `-handshake-queue` | 256 | 等待队列上限 |
+| `-handshake-max-wait` | 10s | 单次排队最长等待 |
+
+等待中的前台请求优先于补池任务，同类按入队顺序调度；每条新 socket（包括旧 PREPARE 能力回退）独立申请，AUTH OK 后立即释放，目标慢拨号不会继续占据握手并发名额。池命中不申请新握手额度。取消可退出队列，队列满或超时会失败，不创建无限等待任务。排队与节点 TCP/TLS 共用原15秒远端建连预算，并受整体38秒setup期限约束；不是额外增加10秒。默认值为标准服务端入口限额留余量，多进程共享出口或服务端自定义更紧限额时仍须统一规划。30秒 stats 的 `handshake_` 前缀字段包括 active、background_active、waiting、foreground、background、queued、rejected、canceled、wait_duration、max_wait_duration。
+
 ## 预连接池
 
-客户端默认 `-pool-size 4 -pool-max 16`，按需在 4～16 条备用容量间调整；pool-size 范围 0～32；设为 0 使用原来的 TCP/TLS + AUTH/CONNECT 流水建连。后台完成 TLS 和 AUTH 后协商PREPARE，连接只用于一次后续CONNECT或UDP；不会复用已转发过数据的连接，也没有多路复用。备用连接用完就补充，池为空时立即走普通建连，不等待补充。
+客户端默认 `-pool-size 4 -pool-max 16 -pool-adaptive-idle=true`，正常需求时在 4～16 条目标备用容量间调整，稀疏需求时逐步降至1条；pool-size 范围 0～32；设为 0 使用原来的 TCP/TLS + AUTH/CONNECT 流水建连。后台完成 TLS 和 AUTH 后协商PREPARE，连接只用于一次后续CONNECT或UDP；不会复用已转发过数据的连接，也没有多路复用。备用连接用完就补充，池为空时立即走普通建连，不等待补充。
 
 新客户端先发送 `AUTH → PREPARE ACK`；支持的新服务端回复 `OK → READY ACK`，交接后收到CONNECT/UDP即先回复ACK，再继续目标拨号或UDP建立，最后回复原OK/ERR。命令发送与即时ACK共用独立2秒期限；ACK后恢复目标响应等待，正常慢目标不会因2秒期限被提前回退。服务端发送ACK后直接继续处理，不等待客户端确认，不强制增加一次控制往返。
 
 只有本次连接明确协商READY ACK才启用2秒期限。旧客户端仍用PREPARE/READY且不会收到ACK；旧服务端在AUTH成功后对新探测返回EOF/ERR时，新客户端最多换一条连接重试旧PREPARE。仅有效旧READY会缓存旧能力，缓存按池隔离5分钟后可重新探测；并行首次填充可能各探测一次。AUTH失败、BUSY、超时、取消或畸形协商响应不触发旧协议重试。未协商旧连接保留原控制等待行为，不能承诺其静默失效也在2秒内恢复。
 
 备用连接最长闲置 45 秒，后台被动读取以发现 EOF/失效，优先取最近入池的就绪连接，取用前停止后台读取并交接同一个缓冲读取器。较旧的连接仍由守护任务检查并按期续建/回收；新鲜度不能证明链路健康，命令 ACK 期限和失败回退仍有效。失败按 0.5～30 秒指数退避并增加随机抖动；不支持 PREPARE 的旧服务端可正常走普通流程，后台以较长退避周期重新探测。仅在未发送任何应用负载的备用连接发生传输错误时，允许一次普通建连回退；明确的目标拨号失败不自动重试。请求总建连期限保持有界。
+
+普通建连、准备 READY 和取用备用连接在交接前都会停止取消回调；若回调已经开始，则等待关闭动作结束，再复查 context。已取消的 setup 返回 context 根错误并清空待交出的连接/读取器，不能把关闭产生的错误误判成可重试的备用故障。成功交接后，setup 的取消不再关闭业务连接；缓冲读取器及其预读负载继续交给转发。
 
 服务端 `-max-idle 64` 限制全服务的已认证备用连接，0 禁用 PREPARE；备用连接最长等待 CONNECT 60 秒，超时释放。闲置期间释放建连名额，收到 CONNECT 后重新申请，防止无限目标拨号；备用容量满返回 BUSY。未认证连接仍受 5 秒期限约束，普通 CONNECT 阶段仍为 20 秒。
 
@@ -303,13 +338,30 @@ JSON 保留标准 time/level/msg/component 和现有长字段名，例如 client
 
 ## 自适应预连接与拨号测量
 
-可选 `-pool-idle-size 1 -pool-idle-after 2m`：连续无取用达到 idle-after 后，每30秒向指定空闲下限缩减1条；范围1～pool-size，至少保留一条目标备用。默认 idle-size=0 禁用此功能，维持原有容量下限；pool-size=0 时不能启用。多余连接自然到期；收缩时如果所有就绪连接都进入续期窗口，仍逐条准备一条新备用，避免仅因存在多余连接而推迟最后备用的续建。已有新鲜备用时不续建其余多余连接，硬容量和失败退避仍生效，准备过慢或断网时仍可能暂时空池。新请求立即将目标恢复到正常 pool-size，再按既有规则扩容；取用不等待补充，突发请求可能直接建连。TTL、证书、协议和已交接连接保持原语义。该选项需要以实际命中率/P95验证，不保证吞吐或时延提升；`pool-max=0` 仍固定正常容量，但显式启用 idle-size 可在空闲时缩减。
+默认 `-pool-adaptive-idle=true` 按30秒窗口统计 Take 请求：上一窗口不超过2次时进入低需求状态，每30秒向 `max(1, pool-idle-size)` 缩减1条目标容量；当前窗口第3次取用立即恢复正常 pool-size，再按耗尽规则扩容。这样少量定时探测不会始终保留全池。`-pool-adaptive-idle=false` 关闭这条低需求规则；此时默认 `-pool-idle-size 0` 保持正常 size 下限，可显式设置 `-pool-idle-size 1 -pool-idle-after 2m`，连续无取用达到门槛后再向指定下限收缩，首个新请求恢复正常 size。非零 idle-size 范围1～pool-size，pool-size=0 时不能设置。
 
-客户端 `-pool-size 4 -pool-max 16`：size 是备用容量下限，max 是自适应上限（均不含已经转发的连接）。当请求取用时就绪数不超过 1，目标容量增加 1，最多达到 max；取用、失效立即触发补充。连续 30 秒无取用后，每 30 秒目标容量减 1，最低回到 size。已有多余空闲连接自然到期释放，不中断正在使用的连接。此为需求耗尽驱动的保守自适应，不是基于 QPS/补充时长的预测算法。后台补充与 ready 总量受目标限制；收缩后已经启动的补充可能短暂超过新目标，但不超过 max。`-pool-max 0` 或等于 size 使用固定容量；`-pool-size 0` 禁用池。非零 max 必须不小于 size，最大 32；例如 size=32 时须同时指定 max=32。服务端 `-max-idle` 为所有客户端共享，扩容仍可能被 BUSY 拒绝，沿用有界退避。
+正常需求下，取用时就绪数不超过1会增加目标容量，最多达到 pool-max；连续30秒无取用后，每30秒减1，最低回到当前策略下限。`-pool-max 0` 或等于 size 限制正常容量扩张，但不关闭低需求或显式空闲收缩；若需要固定 size，须同时关闭 adaptive-idle 并保持 idle-size=0。非零 max 不小于 size 且不超过32。多余空闲连接自然到期释放，不关闭已交接连接；所有就绪连接都进入续期窗口时仍保护一条新鲜备用，已有新鲜备用时不续建其他多余连接。默认45秒TTL上限、准备任务上限、共享失败退避和硬容量不变；收缩后已启动的补充可能短暂超过新目标，但不超过 max。取用不等待补池，突发或断网时仍可能冷拨号，不能据此承诺公网P95改善。
 
 每 30 秒 stats 新增：JSON `pool_hits/pool_misses/pool_fallbacks/pool_hit_rate/pool_target/pool_filling`，文本 `hit/miss/fallbacks/hit_pct/pool_target/filling`。hit/miss 统计启动以来的 Take 调用结果；命中指有效备用连接成功交接，不代表目标拨号成功；命中后传输错误转普通建连时同时增加 fallback。百分比为 100*hit/(hit+miss)，无请求为 0；禁用池时这些计数为 0，不将普通连接计为 miss。计数快照加锁，不改变流量和重试语义。
 
+`pool_low_demand` 标明当前低需求状态；`pool_renewed` 与 `pool_retry` 继续记录后台替换和失败退避。启动同时输出 `pool_adaptive_idle`。
+
 服务端 ready 与拨号失败日志增加 `dns_duration`（text: dns）、`target_tcp_duration`（text: target_tcp）及 `dns_retry_count`（text: dns_retry）；`target_dial_duration`（dial）继续表示 DNS+TCP 总拨号墙钟耗时。通过标准库 httptrace 观察 net.Dialer，不自行解析再顺序拨 IP，保留系统解析器、IPv4/IPv6 并行回退和原连接期限。临时 DNS 错误或 DNS 超时最多重试一次，等待100ms；所有尝试和退避共享进入拨号时确定的总期限，取父 context、Dialer.Timeout 与 Dialer.Deadline 的最早值，不为重试重新起算10秒。`dns_retry_count` 只计实际开始的重试，期限耗尽而未启动的不计；NXDOMAIN 不重试。DNS 失败日志区分 `dns_not_found`、`dns_timeout`、`dns_temporary` 和其他 `dns`。各次尝试的 DNS/TCP 时间累加；IP 字面量 dns=0。TCP 时间覆盖拨号地址尝试及双栈回退，不把并发尝试分别相加。DNS 时间包括系统解析器处理，不代表纯公网 DNS RTT；分项之和与总时间可能有调度开销差异。不引入 DNS 缓存。
+
+### 可选目标 DNS 恢复
+
+服务端可显式配置备用解析器；以下地址为文档占位值，部署前替换成实际可达的解析器：
+
+```json
+{
+  "dns_fallback_servers": ["192.0.2.53:53"],
+  "dns_stage_timeout_ms": 1500
+}
+```
+
+未配置备用列表时使用标准解析器，不联系任何新增公共解析器；UDP本轮接入统一拨号 helper 后，也具有临时DNS错误最多一次、间隔100ms的有界重试，不能视作原UDP拨号行为完全不变。未启用备用时没有新增DNS阶段期限，单独配置非零期限会拒绝启动。列表最多4个唯一的 IP:数字端口，不接受需引导解析的主机名或 URL；启用时阶段期限0/缺省取1500ms，非零范围100～10000ms。系统 DNS 首先尝试，只有 DNS 超时/临时失败才按列表切换，每次切换前等待100ms；NXDOMAIN、TCP失败和父期限耗尽不切换。阶段计时只覆盖实际 DNS 查找，DNS完成后停止并等待定时回调，不能延续到TCP阶段。所有尝试仍共用原总拨号预算，不重启目标TCP或重放负载。
+
+服务端每次 run 通过 `PrepareOptions` 编译并共享解析器给 TCP/UDP 目标拨号，保留标准 `net.Resolver` 对并发相同查找的合并（singleflight），不增加地址或负结果缓存、不强制 IPv4、不自行顺序拨 IP。该策略不改变客户端节点DNS或SOCKS来源域名解析，也不能通过证书 SIGHUP 热更新；改变 DNS 配置须重新启动。`dns_fallback_count` 只计实际启动的备用解析器尝试；UDP每目标拨号在DEBUG记录，不逐包刷日志。
 
 ## 大流量吞吐基准
 

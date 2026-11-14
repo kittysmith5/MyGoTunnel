@@ -19,6 +19,7 @@ import (
 	"mygotunnel/internal/config"
 	"mygotunnel/internal/datagram"
 	"mygotunnel/internal/diagnostics"
+	"mygotunnel/internal/handshake"
 	"mygotunnel/internal/logging"
 	"mygotunnel/internal/operations"
 	"mygotunnel/internal/preconnect"
@@ -42,8 +43,16 @@ func main() {
 	importCode := flag.Bool("import", false, "import connection code from stdin and exit")
 	poolMax := flag.Int("pool-max", 16, "maximum adaptive preconnections, size must not exceed this; 0 fixes pool at pool-size")
 	poolSize := flag.Int("pool-size", 4, "authenticated preconnections, 0 disables, maximum 32")
-	poolIdleSize := flag.Int("pool-idle-size", 0, "optional idle pool floor, 1..pool-size; 0 keeps normal floor")
+	poolIdleSize := flag.Int("pool-idle-size", 0, "optional idle pool floor, 1..pool-size; 0 uses the adaptive/default floor")
 	poolIdleAfter := flag.Duration("pool-idle-after", 2*time.Minute, "no-demand interval before shrinking toward pool-idle-size")
+	poolAdaptiveIdle := flag.Bool("pool-adaptive-idle", true, "reduce the idle pool for sparse demand and restore its floor on bursts")
+	hs := handshake.Defaults()
+	handshakeRate := flag.Int("handshake-rate", hs.Rate, "maximum new TLS handshakes per second")
+	handshakeBurst := flag.Int("handshake-burst", hs.Burst, "new TLS handshake burst allowance")
+	handshakeConcurrent := flag.Int("handshake-concurrency", hs.Concurrent, "maximum concurrent TLS connection setups")
+	handshakeBackground := flag.Int("handshake-background", hs.Background, "maximum background TLS setups")
+	handshakeQueue := flag.Int("handshake-queue", hs.Queue, "maximum waiting TLS setups")
+	handshakeWait := flag.Duration("handshake-max-wait", hs.MaxWait, "maximum time queued for a new TLS setup")
 	maxConnections := flag.Int("max-connections", 1024, "maximum accepted local connections")
 	maxSetup := flag.Int("max-setup", 128, "maximum concurrent connection setups; established tunnels do not count")
 	logLevel := flag.String("log-level", "info", "log level: debug, info, warn, or error")
@@ -87,7 +96,8 @@ func main() {
 	defer stopMetrics()
 	ctx, stopSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignal()
-	if err := runContext(ctx, *shutdownTimeout, *configPath, logger, *maxSetup, clientOptions{poolSize: *poolSize, maxConnections: *maxConnections, poolMax: *poolMax, poolIdleSize: *poolIdleSize, poolIdleAfter: *poolIdleAfter}); err != nil {
+	handshakeOptions := handshake.Options{Rate: *handshakeRate, Burst: *handshakeBurst, Concurrent: *handshakeConcurrent, Background: *handshakeBackground, Queue: *handshakeQueue, MaxWait: *handshakeWait}
+	if err := runContext(ctx, *shutdownTimeout, *configPath, logger, *maxSetup, clientOptions{poolSize: *poolSize, maxConnections: *maxConnections, poolMax: *poolMax, poolIdleSize: *poolIdleSize, poolIdleAfter: *poolIdleAfter, poolAdaptiveIdle: *poolAdaptiveIdle, handshakes: &handshakeOptions}); err != nil {
 		logger.Error("stopped", "error", err)
 		stopMetrics()
 		os.Exit(1)
@@ -97,6 +107,8 @@ func main() {
 type clientOptions struct {
 	poolSize, maxConnections, poolMax, poolIdleSize int
 	poolIdleAfter                                   time.Duration
+	poolAdaptiveIdle                                bool
+	handshakes                                      *handshake.Options
 }
 
 func run(configPath string, logger *slog.Logger, maxSetup int, options ...clientOptions) error {
@@ -107,7 +119,7 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 	if grace < 0 {
 		return fmt.Errorf("shutdown-timeout must not be negative")
 	}
-	opts := clientOptions{poolSize: 4, maxConnections: 1024, poolMax: 16}
+	opts := clientOptions{poolSize: 4, maxConnections: 1024, poolMax: 16, poolAdaptiveIdle: true}
 	if len(options) > 0 {
 		opts = options[0]
 	}
@@ -120,10 +132,18 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 	if opts.poolIdleSize < 0 || opts.poolIdleSize > opts.poolSize || opts.poolIdleAfter < 0 {
 		return fmt.Errorf("invalid idle pool limits")
 	}
+	handshakeOptions := handshake.Defaults()
+	if opts.handshakes != nil {
+		handshakeOptions = *opts.handshakes
+	}
+	if err := handshakeOptions.Validate(); err != nil {
+		return fmt.Errorf("invalid TLS handshake limits: %w", err)
+	}
 	cfg, err := config.LoadClientConfig(configPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	cfg.HandshakeScheduler = handshake.New(handshakeOptions)
 	resources := datagram.NewResources(cfg.ProcessLimits())
 	authLimiter := authlimit.New(4096, 5, time.Minute, time.Minute)
 	defer resources.Close()
@@ -155,11 +175,19 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 		"max_setup", maxSetup,
 		"max_idle", poolLimit,
 		"pool_idle_size", opts.poolIdleSize,
+		"pool_adaptive_idle", opts.poolAdaptiveIdle,
+		"handshake_rate", handshakeOptions.Rate,
+		"handshake_burst", handshakeOptions.Burst,
+		"handshake_concurrency", handshakeOptions.Concurrent,
+		"handshake_background_limit", handshakeOptions.Background,
+		"handshake_queue_limit", handshakeOptions.Queue,
+		"handshake_max_wait", handshakeOptions.MaxWait,
+		"udp_advertise_host", cfg.UDPAdvertiseHost,
 	)
 
 	var pool *preconnect.Pool
 	if opts.poolSize > 0 {
-		pool, err = preconnect.New(preconnect.Options{Size: opts.poolSize, MaxSize: opts.poolMax, IdleSize: opts.poolIdleSize, IdleAfter: opts.poolIdleAfter}, preconnect.NewPreparer(cfg), logger)
+		pool, err = preconnect.New(preconnect.Options{Size: opts.poolSize, MaxSize: opts.poolMax, IdleSize: opts.poolIdleSize, IdleAfter: opts.poolIdleAfter, AdaptiveIdle: opts.poolAdaptiveIdle}, preconnect.NewPreparer(cfg), logger)
 		if err != nil {
 			return err
 		}
@@ -175,7 +203,9 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 			ps = pool.Stats()
 			idle = ps.Idle
 		}
-		return append([]any{"auth_rate_limited", authLimiter.Limited(), "active_connections", metrics.Open.Load(), "max_connections", opts.maxConnections, "setup_connections", metrics.Setup.Load(), "max_setup", maxSetup, "idle_connections", idle, "max_idle", ps.Max, "rejected", metrics.Rejected.Load(), "pool_hits", ps.Hits, "pool_misses", ps.Misses, "pool_fallbacks", ps.Fallbacks, "pool_hit_rate", ps.HitRate, "pool_target", ps.Target, "pool_filling", ps.Filling, "pool_renewed", ps.Renewed, "pool_retry", ps.Retry}, logging.UDPResourceAttrs(resources)...)
+		stats := cfg.HandshakeScheduler.Stats()
+		attrs := append([]any{"auth_rate_limited", authLimiter.Limited(), "active_connections", metrics.Open.Load(), "max_connections", opts.maxConnections, "setup_connections", metrics.Setup.Load(), "max_setup", maxSetup, "idle_connections", idle, "max_idle", ps.Max, "rejected", metrics.Rejected.Load(), "pool_hits", ps.Hits, "pool_misses", ps.Misses, "pool_fallbacks", ps.Fallbacks, "pool_hit_rate", ps.HitRate, "pool_target", ps.Target, "pool_filling", ps.Filling, "pool_low_demand", ps.LowDemand, "pool_renewed", ps.Renewed, "pool_retry", ps.Retry}, logging.UDPResourceAttrs(resources)...)
+		return append(attrs, "handshake_active", stats.Active, "handshake_background_active", stats.BackgroundActive, "handshake_waiting", stats.Waiting, "handshake_foreground", stats.Foreground, "handshake_background", stats.Background, "handshake_queued", stats.Queued, "handshake_rejected", stats.Rejected, "handshake_canceled", stats.Canceled, "handshake_wait_duration", stats.Wait, "handshake_max_wait_duration", stats.MaxWait)
 	})
 	defer stopStats()
 	return admission.ServeContext(ctx, grace, ln, maxSetup, opts.maxConnections, func(conn net.Conn, permit *admission.Permit) {
@@ -274,7 +304,8 @@ func handleClientWithResourcesAndAuthLimiter(parent context.Context, clientConn 
 	}
 	cancel()
 	if err != nil {
-		logging.Failure(requestLogger, session.Stage, err, "pool_hit", session.PoolHit, "pool_fallback", session.PoolFallback, "socks_duration", socksDuration, "control_duration", session.ControlDuration, "pool_acquire_duration", session.PoolAcquireDuration, "pool_ack_duration", session.AckDuration, "tcp_duration", session.Dial.TCPDuration, "tls_duration", session.Dial.TLSDuration, "tls_resumed", session.Dial.TLSResumed, "setup_duration", time.Since(startedAt))
+		attrs := append(remoteSessionLogAttrs(session), "socks_duration", socksDuration, "setup_duration", time.Since(startedAt))
+		logging.Failure(requestLogger, session.Stage, err, attrs...)
 		code := socks5.ReplyCode(err)
 		var typed *tunnel.TargetError
 		if !errors.As(err, &typed) && errors.Is(err, errTargetRejected) {
@@ -300,20 +331,13 @@ func handleClientWithResourcesAndAuthLimiter(parent context.Context, clientConn 
 		return
 	}
 	releaseSetup()
-	requestLogger.Info("ready", "remote_addr", cfg.RemoteAddr,
-		"socks_duration", socksDuration,
-		"tcp_duration", session.Dial.TCPDuration,
-		"tls_duration", session.Dial.TLSDuration, "tls_resumed", session.Dial.TLSResumed,
-		"control_duration", session.ControlDuration,
-		"pool_hit", session.PoolHit,
-		"pool_fallback", session.PoolFallback,
-		"pool_acquire_duration", session.PoolAcquireDuration,
-		"pool_ack_duration", session.AckDuration,
-		"setup_duration", time.Since(startedAt))
+	attrs := append(remoteSessionLogAttrs(session), "remote_addr", cfg.RemoteAddr,
+		"socks_duration", socksDuration, "setup_duration", time.Since(startedAt))
+	requestLogger.Info("ready", attrs...)
 	abortContext := context.Background()
 	if len(abortContexts) > 0 && abortContexts[0] != nil {
 		abortContext = abortContexts[0]
 	}
-	result := relay.CopyBidirectionalContext(abortContext, clientConn, clientReader, remoteConn, remoteReader)
+	result := relay.CopyBidirectionalObservedContext(abortContext, clientConn, clientReader, remoteConn, remoteReader, logging.FirstDataObserver(requestLogger))
 	logging.LogTunnelResult(requestLogger, result, startedAt, "application", "tunnel")
 }

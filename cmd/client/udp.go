@@ -76,6 +76,11 @@ func handleUDPAssociate(parent context.Context, clientConn net.Conn, request soc
 
 func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn, request socks5.Request, cfg *config.ClientConfig, logger *slog.Logger, startedAt time.Time, releaseSetup func(), pool *preconnect.Pool, lookup udpSourceLookup, limits ...*datagram.Resources) {
 	const udpFrameQueueSize = 256
+	if err := cfg.ValidateUDPAdvertisement(); err != nil {
+		logging.Failure(logger, "udp_advertise", err)
+		_ = socks5.Reply(clientConn, 0x01)
+		return
+	}
 	resources := datagram.SelectResources(limits)
 	tcpPeer, ok := clientConn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
@@ -151,7 +156,7 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 	session, err := openRemoteUDP(ctx, cfg, pool)
 	cancel()
 	if err != nil {
-		logging.Failure(logger, session.Stage, err)
+		logging.Failure(logger, session.Stage, err, remoteSessionLogAttrs(session)...)
 		_ = socks5.Reply(clientConn, socks5.ReplyCode(err))
 		return
 	}
@@ -170,7 +175,7 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 	if bound.IP == nil || bound.IP.IsUnspecified() {
 		bound.IP = net.IPv4(127, 0, 0, 1)
 	}
-	if err := socks5.ReplyBound(clientConn, 0x00, &bound); err != nil {
+	if err := replyUDPRelay(clientConn, &bound, cfg.UDPAdvertiseHost); err != nil {
 		logger.Warn("send UDP ASSOCIATE response failed", "error", err)
 		return
 	}
@@ -183,16 +188,13 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 		return
 	}
 	releaseSetup()
-	logger.Info("ready", "transport", "udp", "remote_addr", cfg.RemoteAddr,
+	logger.With(remoteSessionLogAttrs(session)...).Info("ready", "transport", "udp", "remote_addr", cfg.RemoteAddr,
 		"udp_source_policy", cfg.UDPSourceMode(), "udp_relay_port", bound.Port,
+		"udp_advertise_host", cfg.UDPAdvertiseHost,
 		"udp_source_declared_addr", net.JoinHostPort(request.Address, strconv.Itoa(int(request.Port))),
 		"udp_source_allowed_ips", udpSourceIPSummary(allowedSources), "udp_source_allowed_count", len(allowedSources),
 		"udp_source_allowed_port", port,
-		"socks_duration", socksDuration, "pool_hit", session.PoolHit,
-		"pool_fallback", session.PoolFallback, "pool_acquire_duration", session.PoolAcquireDuration,
-		"pool_ack_duration", session.AckDuration,
-		"tcp_duration", session.Dial.TCPDuration, "tls_duration", session.Dial.TLSDuration, "tls_resumed", session.Dial.TLSResumed,
-		"control_duration", session.ControlDuration, "setup_duration", time.Since(startedAt))
+		"socks_duration", socksDuration, "setup_duration", time.Since(startedAt))
 
 	stop := make(chan struct{})
 	var stopOnce sync.Once
@@ -213,7 +215,7 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 	var clientUDPmu sync.Mutex
 	maxBytes, maxAge := cfg.QueueLimits()
 	responses := datagram.NewQueue(128, maxBytes, maxAge, nil, resources)
-	requests := datagram.NewQueue(udpFrameQueueSize, maxBytes, maxAge, nil, resources)
+	requests := datagram.NewKeyedQueue(udpFrameQueueSize, maxBytes, maxAge, resources)
 	tunnelWriter := tunnel.NewDatagramWriter(remoteConn, cfg.WriteTimeout())
 	var uploaded atomic.Uint64
 	var downloaded atomic.Uint64
@@ -253,9 +255,10 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 			"source_binding_drops", bindingDrops, "invalid_datagrams", invalidDrops, "oversized_datagrams", oversizedDrops,
 			"first_datagram_seen", !firstDatagramAt.IsZero(), "first_datagram_duration", firstDuration,
 			"first_accepted_datagram_seen", !firstAcceptedAt.IsZero(), "first_accepted_datagram_duration", acceptedDuration,
-			"dropped_datagrams", dropped.Load()+in.ExpiredDrops+out.ExpiredDrops,
+			"dropped_datagrams", dropped.Load()+in.ExpiredDrops+out.ExpiredDrops+in.EvictedDrops,
 			"queue_full_drops", in.FullDrops+out.FullDrops, "queue_expired_drops", in.ExpiredDrops+out.ExpiredDrops,
 			"queue_resource_drops", in.ResourceDrops+out.ResourceDrops,
+			"request_fair_evictions", in.EvictedDrops, "request_peak_flows", in.PeakFlows,
 			"request_queue_peak_bytes", in.PeakBytes, "response_queue_peak_bytes", out.PeakBytes,
 			"udp_write_errors", writeErrors.Load(), "duration", time.Since(startedAt))
 	}()
@@ -370,10 +373,11 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 			dropped.Add(1)
 			continue
 		}
-		if err := socks5.ValidateUDPDatagram(packet[:n]); err != nil {
+		header, _, parseErr := socks5.ParseUDPHeader(packet[:n])
+		if parseErr != nil {
 			invalidDrops++
 			dropped.Add(1)
-			logger.Debug("drop malformed SOCKS5 UDP datagram", "error", err)
+			logger.Debug("drop malformed SOCKS5 UDP datagram", "error", parseErr)
 			continue
 		}
 		if firstAcceptedAt.IsZero() {
@@ -390,7 +394,7 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 			return
 		default:
 		}
-		if requests.PushCopy(packet[:n]) {
+		if requests.PushKeyCopy(packet[3:header.Size], packet[:n]) {
 			uploaded.Add(1)
 		} else {
 			dropped.Add(1)

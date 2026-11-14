@@ -22,11 +22,14 @@ import (
 )
 
 type udpAssociationTest struct {
-	control net.Conn
-	remote  net.Conn
-	relay   *net.UDPAddr
-	done    <-chan struct{}
-	logs    *bytes.Buffer
+	control        net.Conn
+	remote         net.Conn
+	relay          *net.UDPAddr
+	done           <-chan struct{}
+	logs           *bytes.Buffer
+	advertisedHost string
+	advertisedPort uint16
+	advertisedType byte
 }
 
 // Exercise the real uTLS connection and TCP peer addresses without using an
@@ -127,13 +130,42 @@ func newUDPAssociationTestConfig(t *testing.T, request socks5.Request, wantRep b
 		}
 	})
 	_ = control.SetReadDeadline(time.Now().Add(3 * time.Second))
-	var reply [10]byte
+	var reply [4]byte
 	if _, err := io.ReadFull(control, reply[:]); err != nil {
 		t.Fatal(err)
 	}
-	if reply[0] != 5 || reply[1] != wantRep || reply[3] != 1 {
+	if reply[0] != 5 || reply[1] != wantRep || reply[2] != 0 {
 		t.Fatalf("UDP association reply: %v", reply)
 	}
+	var advertised string
+	var address []byte
+	switch reply[3] {
+	case 1:
+		address = make([]byte, 4)
+	case 4:
+		address = make([]byte, 16)
+	case 3:
+		var size [1]byte
+		if _, err := io.ReadFull(control, size[:]); err != nil {
+			t.Fatal(err)
+		}
+		address = make([]byte, int(size[0]))
+	default:
+		t.Fatalf("invalid advertised address type: %d", reply[3])
+	}
+	if _, err := io.ReadFull(control, address); err != nil {
+		t.Fatal(err)
+	}
+	if reply[3] == 3 {
+		advertised = string(address)
+	} else {
+		advertised = net.IP(address).String()
+	}
+	var port [2]byte
+	if _, err := io.ReadFull(control, port[:]); err != nil {
+		t.Fatal(err)
+	}
+	advertisedPort := binary.BigEndian.Uint16(port[:])
 	if wantRep != 0 {
 		select {
 		case <-done:
@@ -147,9 +179,16 @@ func newUDPAssociationTestConfig(t *testing.T, request socks5.Request, wantRep b
 		}
 		return udpAssociationTest{control: control, done: done, logs: logs}
 	}
+	actualIP := net.ParseIP(advertised)
+	if cfg.UDPAdvertiseHost != "" {
+		// The test connects to the real local socket rather than the configured
+		// public advertisement. Production source filtering/binding stays local.
+		actualIP = net.IPv4(127, 0, 0, 1)
+	}
 	return udpAssociationTest{
 		control: control, remote: <-remoteConn, done: done, logs: logs,
-		relay: &net.UDPAddr{IP: net.IP(reply[4:8]), Port: int(binary.BigEndian.Uint16(reply[8:]))},
+		relay:          &net.UDPAddr{IP: actualIP, Port: int(advertisedPort)},
+		advertisedHost: advertised, advertisedPort: advertisedPort, advertisedType: reply[3],
 	}
 }
 

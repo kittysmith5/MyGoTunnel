@@ -16,6 +16,15 @@ const dnsRetryDelay = 100 * time.Millisecond
 type Timings struct {
 	DNS, TCP   time.Duration
 	DNSRetries int
+	// DNSFallbacks counts attempts actually started with an explicitly
+	// configured alternate resolver, not failed DNS packets or TCP retries.
+	DNSFallbacks int
+}
+
+// DialOnce observes one standard dialer invocation without changing resolver,
+// retry, address-family selection, or Happy Eyeballs behavior.
+func DialOnce(ctx context.Context, dialer *net.Dialer, network, address string) (net.Conn, Timings, error) {
+	return dialOnce(ctx, dialer.DialContext, network, address)
 }
 
 func Dial(ctx context.Context, dialer *net.Dialer, network, address string) (net.Conn, Timings, error) {

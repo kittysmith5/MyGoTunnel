@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"mygotunnel/internal/config"
+	"mygotunnel/internal/handshake"
 	"mygotunnel/internal/tunnel"
 	"mygotunnel/internal/utlsconn"
 	"net"
@@ -28,6 +29,16 @@ type Entry struct {
 	guardErr    error
 	expires     time.Time
 	refreshAt   time.Time
+	preparedAt  time.Time
+}
+
+// ReadyAge is time since preparation finished; zero means an entry was not
+// published by a pool/preparer. The timestamp is immutable after publication.
+func (e *Entry) ReadyAge() time.Duration {
+	if e == nil || e.preparedAt.IsZero() {
+		return 0
+	}
+	return max(0, time.Since(e.preparedAt))
 }
 
 func Prepare(ctx context.Context, cfg *config.ClientConfig) (entry *Entry, err error) {
@@ -37,9 +48,12 @@ func Prepare(ctx context.Context, cfg *config.ClientConfig) (entry *Entry, err e
 // NewPreparer scopes capability discovery to one configured pool. Old servers
 // get one legacy retry after authenticated unsupported negotiation; that result
 // is cached for a bounded interval, allowing subsequent server upgrades.
-func NewPreparer(cfg *config.ClientConfig) Factory {
+func NewPreparer(cfg *config.ClientConfig, schedulers ...*handshake.Scheduler) Factory {
 	var legacyUntil atomic.Int64
 	return func(ctx context.Context) (*Entry, error) {
+		if len(schedulers) > 0 {
+			ctx = handshake.WithScheduler(ctx, schedulers[0])
+		}
 		if time.Now().UnixNano() < legacyUntil.Load() {
 			return Prepare(ctx, cfg)
 		}
@@ -60,20 +74,40 @@ func NewPreparer(cfg *config.ClientConfig) Factory {
 
 func prepare(ctx context.Context, cfg *config.ClientConfig, ack bool) (entry *Entry, err error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	scheduler := cfg.HandshakeScheduler
+	if scheduler == nil {
+		scheduler = handshake.FromContext(ctx)
+	}
+	release, _, err := scheduler.Acquire(dialCtx, true)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	defer release()
 	conn, timings, err := utlsconn.DialWithOptions(dialCtx, cfg.RemoteAddr, cfg.SNI, cfg.CertificateFingerprint, utlsconn.Options{SessionCache: cfg.TLSSessionCache})
 	cancel()
 	if err != nil {
+		if contextErr := ctx.Err(); contextErr != nil {
+			return nil, contextErr
+		}
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { closeUnused(conn) })
-	defer stop()
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		closeUnused(conn)
+		close(interrupted)
+	})
 	defer func() {
+		// A completed READY cannot transfer ownership while a cancellation
+		// callback still owns the right to close this connection.
+		if !stop() {
+			<-interrupted
+		}
+		if contextErr := ctx.Err(); contextErr != nil {
+			err = contextErr
+		}
 		if err != nil {
-			// Cancellation closes the socket to interrupt any setup I/O. That
-			// close can surface before the next protocol read checks ctx.Err.
-			if contextErr := ctx.Err(); contextErr != nil {
-				err = contextErr
-			}
+			entry = nil
 			closeUnused(conn)
 		}
 	}()
@@ -100,11 +134,15 @@ func prepare(ctx context.Context, cfg *config.ClientConfig, ack bool) (entry *En
 	if response != "OK" {
 		return nil, tunnel.ErrAuthRejected
 	}
+	release()
 	response, err = tunnel.ReadLine(reader)
 	if err != nil {
 		// An old server closes after receiving its unknown PREPARE command.
-		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			return nil, ctx.Err()
+		if contextErr := ctx.Err(); contextErr != nil {
+			return nil, contextErr
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, err
 		}
 		var timeout net.Error
 		if errors.As(err, &timeout) && timeout.Timeout() {
@@ -131,7 +169,7 @@ func prepare(ctx context.Context, cfg *config.ClientConfig, ack bool) (entry *En
 	if err = conn.SetDeadline(time.Time{}); err != nil {
 		return nil, err
 	}
-	return &Entry{Conn: conn, Reader: reader, DialTimings: timings, CommandACK: commandACK}, nil
+	return &Entry{Conn: conn, Reader: reader, DialTimings: timings, CommandACK: commandACK, preparedAt: time.Now()}, nil
 }
 
 // Prepared connections have not carried application payload. Close the raw

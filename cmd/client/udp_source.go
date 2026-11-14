@@ -2,12 +2,14 @@ package main
 
 import (
 	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"syscall"
 
 	"mygotunnel/internal/config"
+	"mygotunnel/internal/socks5"
 )
 
 // The default policy enforces the declared endpoint. NAT mode accepts only the
@@ -17,6 +19,35 @@ type udpSourceFilter struct {
 	allowed []netip.Addr
 	port    uint16
 	bound   netip.AddrPort
+}
+
+// replyUDPRelay advertises a reachable relay host without changing the bound
+// socket or its authenticated source filter. A domain uses RFC1928 ATYP=3,
+// leaving dynamic DNS resolution to the SOCKS client rather than caching an IP.
+func replyUDPRelay(conn net.Conn, bound *net.UDPAddr, host string) error {
+	if host == "" {
+		return socks5.ReplyBound(conn, 0, bound)
+	}
+	if err := config.ValidateUDPAdvertiseHost(host); err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return socks5.ReplyBound(conn, 0, &net.UDPAddr{IP: ip, Port: bound.Port})
+	}
+	response := []byte{5, 0, 0, 3, byte(len(host))}
+	response = append(response, host...)
+	response = append(response, byte(bound.Port>>8), byte(bound.Port))
+	for len(response) != 0 {
+		n, err := conn.Write(response)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		response = response[n:]
+	}
+	return nil
 }
 
 func newUDPSourceFilter(ips []net.IP, port uint16) udpSourceFilter {

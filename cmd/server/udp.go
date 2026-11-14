@@ -56,6 +56,10 @@ func handleUDPTunnel(tunnelConn net.Conn, reader *bufio.Reader, logger *slog.Log
 }
 
 func handleUDPTunnelWithDial(tunnelConn net.Conn, reader *bufio.Reader, logger *slog.Logger, startedAt time.Time, idleDuration time.Duration, releaseSetup func(), queueConfig config.UDPQueueConfig, dial udpDialFunc, limits ...*datagram.Resources) {
+	handleUDPTunnelWithDialStarted(tunnelConn, reader, logger, startedAt, time.Time{}, idleDuration, releaseSetup, queueConfig, dial, limits...)
+}
+
+func handleUDPTunnelWithDialStarted(tunnelConn net.Conn, reader *bufio.Reader, logger *slog.Logger, startedAt, foregroundStarted time.Time, idleDuration time.Duration, releaseSetup func(), queueConfig config.UDPQueueConfig, dial udpDialFunc, limits ...*datagram.Resources) {
 	resources := datagram.SelectResources(limits)
 	replyStarted := time.Now()
 	if err := tunnel.SendTargetResult(tunnelConn, nil); err != nil {
@@ -67,7 +71,11 @@ func handleUDPTunnelWithDial(tunnelConn net.Conn, reader *bufio.Reader, logger *
 		return
 	}
 	releaseSetup()
-	logger.Info("ready", "transport", "udp", "setup_duration", time.Since(startedAt)-idleDuration, "reply_duration", time.Since(replyStarted))
+	attrs := []any{"transport", "udp", "setup_duration", time.Since(startedAt) - idleDuration, "reply_duration", time.Since(replyStarted)}
+	if !foregroundStarted.IsZero() {
+		attrs = append(attrs, "foreground_setup_duration", time.Since(foregroundStarted))
+	}
+	logger.Info("ready", attrs...)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := ctx.Done()
 	var stopOnce sync.Once

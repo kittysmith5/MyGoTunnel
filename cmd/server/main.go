@@ -143,6 +143,10 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	dnsPolicy, err := dialmetrics.PrepareOptions(cfg.DNSRecoveryConfig.DialOptions())
+	if err != nil {
+		return fmt.Errorf("invalid DNS recovery policy: %w", err)
+	}
 	var entrance *ingress.Server
 	var gate admission.AcceptGate
 	var httpsLimits config.HTTPSConfig
@@ -190,6 +194,10 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 	stopReload := watchCertificateReload(certificates, logger)
 	defer stopReload()
 
+	dnsStageTimeoutMS := cfg.DNSStageTimeoutMS
+	if len(cfg.DNSFallbackServers) > 0 && dnsStageTimeoutMS == 0 {
+		dnsStageTimeoutMS = int(dialmetrics.DefaultDNSStageTimeout / time.Millisecond)
+	}
 	logger.Info("listening",
 		"version", buildinfo.Current().Version,
 		"commit", buildinfo.Current().Commit,
@@ -204,6 +212,8 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 		"https_max_pre_auth_per_ip", httpsLimits.MaxPreAuthPerIP,
 		"https_pre_auth_rate_per_ip", httpsLimits.PreAuthRatePerIP,
 		"https_pre_auth_burst_per_ip", httpsLimits.PreAuthBurstPerIP,
+		"dns_fallback_servers", len(cfg.DNSFallbackServers),
+		"dns_stage_timeout_ms", dnsStageTimeoutMS,
 	)
 
 	idleSlots := make(chan struct{}, opts.maxIdle)
@@ -217,11 +227,12 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 	})
 	defer stopStats()
 	return admission.ServeContext(ctx, grace, ln, maxSetup, opts.maxConnections, func(conn net.Conn, permit *admission.Permit) {
-		handleTunnelContextWithLimiter(ctx, conn, cfg, logger, permit.Release, &serverPoolOptions{idleSlots: idleSlots, resumeSetup: permit.TryAcquire, abortContext: permit.AbortContext(), entrance: entrance, releasePreAuth: permit.ReleasePreAuth, acceptedAt: permit.StartedAt()}, authLimiter, resources)
+		handleTunnelContextWithLimiter(ctx, conn, cfg, logger, permit.Release, &serverPoolOptions{idleSlots: idleSlots, resumeSetup: permit.TryAcquire, abortContext: permit.AbortContext(), entrance: entrance, releasePreAuth: permit.ReleasePreAuth, acceptedAt: permit.StartedAt(), dnsOptions: &dnsPolicy}, authLimiter, resources)
 	}, nil, metrics, gate)
 }
 
 type serverPoolOptions struct {
+	dnsOptions     *dialmetrics.Options
 	idleSlots      chan struct{}
 	resumeSetup    func() bool
 	abortContext   context.Context
@@ -248,6 +259,11 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 	remoteAddr := tunnelConn.RemoteAddr().String()
 	connectionLogger := logging.Connection(logger, remoteAddr)
 	startedAt := time.Now()
+	foregroundStarted := startedAt
+	dnsPolicy := cfg.DNSRecoveryConfig.DialOptions()
+	if poolOptions != nil && poolOptions.dnsOptions != nil {
+		dnsPolicy = *poolOptions.dnsOptions
+	}
 	connectionLogger.Debug("accepted")
 	defer func() {
 		connectionLogger.Debug("released", "duration", time.Since(startedAt))
@@ -341,6 +357,7 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 			connectionLogger.Debug("idle closed", "error", err)
 			return
 		}
+		foregroundStarted = time.Now()
 		if !poolOptions.resumeSetup() {
 			if err := tunnel.SendTargetResult(tunnelConn, syscall.ENOBUFS); err != nil {
 				logging.Failure(connectionLogger, "reply", err)
@@ -363,9 +380,10 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 				return
 			}
 		}
-		handleUDPTunnel(tunnelConn, reader, connectionLogger.With(
+		handleUDPTunnelWithPolicy(tunnelConn, reader, connectionLogger.With(
 			"pool_connection", pooled, "auth_duration", authDuration, "idle_duration", idleDuration,
-			"wait_duration", time.Since(connectStarted)), startedAt, idleDuration, releaseSetup, cfg.UDPQueueConfig, resources...)
+			"background_auth_duration", preparedAuthDuration(pooled, authDuration),
+			"wait_duration", time.Since(connectStarted)), startedAt, foregroundStarted, idleDuration, releaseSetup, cfg, dnsPolicy, resources...)
 		return
 	}
 
@@ -381,7 +399,7 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 	}
 
 	waitDuration := time.Since(connectStarted)
-	requestLogger := connectionLogger.With("target_addr", targetAddr)
+	requestLogger := connectionLogger.With("target_addr", targetAddr, "background_auth_duration", preparedAuthDuration(pooled, authDuration))
 	requestLogger.Debug("connect")
 	if commandACK {
 		if err := acknowledgePrepared(tunnelConn, connectDeadline); err != nil {
@@ -394,20 +412,42 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 	watch := setupwatch.Start(tunnelConn, reader, cancel)
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	targetStarted := time.Now()
-	targetConn, dialTimings, err := dialmetrics.Dial(ctx, dialer, "tcp", targetAddr)
-	if watchErr := watch.Stop(connectDeadline); watchErr != nil {
+	targetConn, dialTimings, err := dialmetrics.DialWithOptions(ctx, dialer, "tcp", targetAddr, dnsPolicy)
+	watchErr := watch.Stop(connectDeadline)
+	var secondaryWatchErr error
+	if watchErr != nil {
 		if targetConn != nil {
 			_ = targetConn.Close()
 		}
-		err = watchErr
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = watchErr
+		} else {
+			// Keep an actual target failure as the root cause when restoring
+			// the ingress deadline also fails during cleanup.
+			secondaryWatchErr = watchErr
+		}
 	}
 	targetDuration := time.Since(targetStarted)
 	cancel()
 	if err != nil {
-		logging.Failure(requestLogger, "dial", err, "dns_duration", dialTimings.DNS, "target_tcp_duration", dialTimings.TCP, "target_dial_duration", targetDuration, "dns_retry_count", dialTimings.DNSRetries, "setup_duration", time.Since(startedAt)-idleDuration)
-		if replyErr := tunnel.SendTargetResult(tunnelConn, err); replyErr != nil {
-			logging.Failure(requestLogger, "reply", replyErr)
+		replyStarted := time.Now()
+		replyErr := tunnel.SendTargetResult(tunnelConn, err)
+		attrs := append(targetDialLogAttrs(targetConn, err),
+			"dns_duration", dialTimings.DNS, "target_tcp_duration", dialTimings.TCP,
+			"target_dial_duration", targetDuration, "dns_retry_count", dialTimings.DNSRetries,
+			"dns_fallback_count", dialTimings.DNSFallbacks, "reply_duration", time.Since(replyStarted),
+			"foreground_setup_duration", time.Since(foregroundStarted), "setup_duration", time.Since(startedAt)-idleDuration)
+		if secondaryWatchErr != nil {
+			attrs = append(attrs, "setup_watch_close_reason", logging.Reason(secondaryWatchErr))
+			requestLogger.Debug("setup_watch_error", "error", secondaryWatchErr)
 		}
+		if replyErr != nil {
+			attrs = append(attrs, "reply_failed", true, "reply_close_reason", logging.Reason(replyErr))
+			requestLogger.Debug("reply_error", "error", replyErr)
+		}
+		// One root failure per target setup; a secondary failed error reply is
+		// attached to it instead of inflating the user-facing failure count.
+		logging.Failure(requestLogger, "dial", err, attrs...)
 		return
 	}
 	defer targetConn.Close()
@@ -423,20 +463,23 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 		return
 	}
 	releaseSetup()
+	requestLogger = requestLogger.With(targetDialLogAttrs(targetConn, nil)...)
 	requestLogger.Info("ready",
 		"pool_connection", pooled,
 		"auth_duration", authDuration,
 		"idle_duration", idleDuration,
 		"wait_duration", waitDuration,
 		"dns_duration", dialTimings.DNS, "target_tcp_duration", dialTimings.TCP, "target_dial_duration", targetDuration, "dns_retry_count", dialTimings.DNSRetries,
+		"dns_fallback_count", dialTimings.DNSFallbacks,
 		"reply_duration", time.Since(replyStarted),
 		"connect_duration", time.Since(connectStarted),
+		"foreground_setup_duration", time.Since(foregroundStarted),
 		"setup_duration", time.Since(startedAt)-idleDuration)
 	abortContext := context.Background()
 	if poolOptions != nil && poolOptions.abortContext != nil {
 		abortContext = poolOptions.abortContext
 	}
-	result := relay.CopyBidirectionalContext(abortContext, tunnelConn, reader, targetConn, targetConn)
+	result := relay.CopyBidirectionalObservedContext(abortContext, tunnelConn, reader, targetConn, targetConn, logging.FirstDataObserver(requestLogger))
 	logging.LogTunnelResult(requestLogger, result, startedAt, "tunnel", "target")
 }
 
