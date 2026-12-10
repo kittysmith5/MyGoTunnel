@@ -55,6 +55,8 @@ func Reason(err error) string {
 		return "auth_limited"
 	case errors.Is(err, socks5.ErrAuthProtocol):
 		return "auth_protocol"
+	case errors.Is(err, socks5.ErrNotSOCKS5):
+		return "socks_protocol"
 	}
 	var target *tunnel.TargetError
 	if errors.As(err, &target) {

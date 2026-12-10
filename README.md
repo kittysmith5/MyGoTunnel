@@ -123,6 +123,8 @@ SOCKS5 同时支持 TCP CONNECT 与 UDP ASSOCIATE。UDP 经现有 TLS/TCP 隧道
 
 UDP ready 日志补充 `udp_source_declared_addr`（ASSOCIATE 声明）、`udp_source_allowed_ips`（最多前8个IP）、`udp_source_allowed_count`（完整数量）和 `udp_source_allowed_port`（0表示由合法首包学习）。会话结束仅记录首个来源拒绝样本 `udp_source_first_rejected_addr/reason` 和 `udp_source_rejected_matches_tcp_peer`；不逐包输出、不记录报文。`udp_source_nat_candidate=true` 只提示 strict 下首个被拒绝的 IP/声明端口与 TCP peer 具备 NAT 排查条件，不能证明报文合法或自动切换模式。`first_datagram_seen/duration` 保持表示首个收到的报文；新增 `first_accepted_datagram_seen/duration` 表示首个通过来源及格式校验的报文，未出现时为 false/0，并不承诺已入队或送达。
 
+ready 和结束日志还包含 `udp_source_tcp_peer_ip_allowed`：仅判断 SOCKS TCP 对端 IP 是否位于实际允许的 IP 集合中，不检查端口，不表示已接受首包。`udp_relay_advertisement` 为 `control_local`（沿用控制连接本地地址）或 `explicit`（配置广告地址），`udp_relay_port_range_configured` 表示是否显式配置中继端口范围。这些字段只帮助排查空关联、来源声明与公网接入；不会自动切换 nat、改变过滤或建立端口映射。零收包本身不能证明被来源规则丢弃。
+
 UDP 结束日志新增 `udp_termination_scope`：`control` 为本地 SOCKS TCP 控制连接终止，`data` 为其余转发阶段终止。stats 的 `udp_control_errors/udp_data_errors` 互斥，之和等于原有 `udp_session_errors`；既有错误与终止原因计数保持，不把控制 reset/timeout 隐藏成正常 EOF。观察器新增对应子计数 `udp_control_failed/udp_data_failed`，保留原 `relay_failed` 总数及旧日志兼容。
 
 客户端可选以下本地策略，不进入连接码：
@@ -184,6 +186,19 @@ SOCKS5 入口经过公网端口转发时，可增加客户端本地配置 `"udp_
 客户端结束日志细分 `received_datagrams`、`source_ip_drops`、`source_port_drops`、`source_binding_drops`、`invalid_datagrams`、`oversized_datagrams`；`first_datagram_seen` 与 `first_datagram_duration` 表示 ready 后是否收到首包及等待时间，首包可能被拒绝。ready 同时记录 `udp_source_policy`、`udp_relay_port`。服务端增加 `target_dial_failures`、`target_dns_failures`、`target_write_failures`、`target_read_failures`，其中 DNS 失败是拨号失败的子集，主动取消或清理关闭不重复计为目标故障。两端有效 UDP 头校验使用借用视图，现有目标查找不再逐包构造主机字符串；只有新增服务端目标才生成地址和持有的键。
 
 UDP 结束记录首个根因的 `stage` / `close_reason`，包括 udp_control、udp_read、udp_tunnel_read、udp_tunnel_write。正常 EOF 为 INFO closed，超时/重置/截断为 WARN failed；人为关闭其他 worker 产生的次生错误不会覆盖根因。结束记录 `udp_tunnel_write_calls/errors/timeouts` 及 `udp_tunnel_write_max_duration`（text毫秒、JSON纳秒），后者包含成功或失败的底层写调用；`queue_resource_drops` 为队列复制时的进程内存拒绝。
+
+两端结束日志补充以下隧道帧诊断，所有 reader/writer worker 退出并 join 后才读取统计，不逐帧输出日志或创建定时器：
+
+| 字段 | 计数口径 |
+|---|---|
+| `udp_tunnel_read_frames/bytes` | 完整消费的帧数及其正文总字节，含 SOCKS UDP 头、不含2字节长度前缀；包含因资源不足而完整消费丢弃的帧 |
+| `udp_tunnel_read_resource_drops` | 上述完整帧中因帧缓冲资源不足而丢弃的数量，是 read_frames 的子集 |
+| `udp_tunnel_read_max_frame_bytes` | 完整消费帧的最大正文字节数，同样含完整丢弃帧 |
+| `udp_tunnel_read_state` | 结束时的 boundary/prefix/body/discard/invalid 状态，只描述本地 TLS 明文分帧进度 |
+| `udp_tunnel_read_prefix_bytes/declared_bytes/partial_bytes` | 当前未完成帧已读长度前缀字节数、声明正文长度、已消费正文字节数；完成后归零，partial 不计入 read_bytes |
+| `udp_tunnel_write_bytes` | Conn.Write 实际接受的字节，包括长度前缀、SOCKS头及错误前的部分写入；不是 TCP ACK、对端完整帧或应用送达数量 |
+
+因此，本端 write 成功与对端 read_frames 增加不是同一事件；完整帧统计也不保证随后通过 SOCKS 校验或完成 UDP 写入。不同端进程的连接 ID 仍不能直接匹配。
 
 每30秒 stats 增加 `udp_sockets/udp_max_sockets`、`udp_buffer_bytes/udp_cached_bytes/udp_buffer_peak_bytes/udp_memory_limit_bytes`、`udp_socket_rejected/udp_memory_rejected`、`udp_sessions_closed/udp_session_errors/udp_tunnel_write_failures/udp_write_timeouts`。最后两项只累计以隧道写失败/写超时为根因结束的会话，不计人为打断产生的次生错误；会话内 write errors/timeouts 则统计写调用。拒绝数是资源申请次数，不能直接当应用丢包率。
 
@@ -258,6 +273,8 @@ TCP 转发结束日志增加 `first_up_duration/first_down_duration`（text `fir
 
 失败记录 `stage` 和 `reason`。阶段包括 socks、tcp、tls、auth、prepare、connect、dial、reply、control、up/down 等。`up` / `down` 指实际首先失败的转发方向，不能用被故意打断的另一方向覆盖。常见原因是 eof、reset、timeout、refused、pipe、closed、truncated、rejected、limit、error。识别到的系统错误只在 DEBUG 中保留完整 error 链；未知错误在 WARN 也保留 error，避免丢失诊断信息。正常双向 EOF 为 INFO closed；连接重置和超时仍是 WARN，不自动认定为正常结束。
 
+已完整读取但版本不是 SOCKS5 的 greeting 使用固定 `ErrNotSOCKS5`（文本仍为 `not SOCKS5`），日志归类 `socks_protocol`。它不包括半截 greeting 的 EOF/超时或认证协议错误，仍为 WARN failed；观察器的失败率统计不变。客户端 TCP setup 清理监测器时保留真实目标错误、拨号错误或父 context 取消；次生清理原因放在 `setup_watch_close_reason`，详细错误仅在 DEBUG 的 `setup_watch_error` 中记录。监测器引起的子 context 取消仍使用其具体入口读错误。
+
 转发失败增加 JSON `failure_phase`（text `phase`）：`copy` 为数据复制失败，`half_close` 为 EOF 后发送半关闭失败。ENOTCONN 归类为 `closed`，仍输出 WARN failed，并保留首个失败方向；正常半关闭仍等待反向数据排空。
 
 TCP 转发失败补充 JSON `error_operation/error_endpoint/error_errno/error_local_addr/error_remote_addr`（text `op/endpoint/errno/error_local/error_remote`）。操作为 read/write/close_write/unknown，端点为 application/tunnel/target/unknown；errno 是所在操作系统的数值，仅可用时输出。仅从根错误的既有 net.OpError 及连接地址推断，嵌套 ReadFrom 优先检查内层错误；歧义、无地址或无法识别时明确 unknown。半关闭目的端由调用位置确定。字段定位的是报错 socket，不能直接归因中间线路或应用行为；错误归因不额外包裹端点，首数据观察另保留 io.Copy 的 WriterTo/ReaderFrom 调度和半关闭行为。
@@ -319,6 +336,8 @@ JSON 保留标准 time/level/msg/component 和现有长字段名，例如 client
 只有本次连接明确协商READY ACK才启用2秒期限。旧客户端仍用PREPARE/READY且不会收到ACK；旧服务端在AUTH成功后对新探测返回EOF/ERR时，新客户端最多换一条连接重试旧PREPARE。仅有效旧READY会缓存旧能力，缓存按池隔离5分钟后可重新探测；并行首次填充可能各探测一次。AUTH失败、BUSY、超时、取消或畸形协商响应不触发旧协议重试。未协商旧连接保留原控制等待行为，不能承诺其静默失效也在2秒内恢复。
 
 备用连接最长闲置 45 秒，后台被动读取以发现 EOF/失效，优先取最近入池的就绪连接，取用前停止后台读取并交接同一个缓冲读取器。较旧的连接仍由守护任务检查并按期续建/回收；新鲜度不能证明链路健康，命令 ACK 期限和失败回退仍有效。失败按 0.5～30 秒指数退避并增加随机抖动；不支持 PREPARE 的旧服务端可正常走普通流程，后台以较长退避周期重新探测。仅在未发送任何应用负载的备用连接发生传输错误时，允许一次普通建连回退；明确的目标拨号失败不自动重试。请求总建连期限保持有界。
+
+池管理器按下一次续期、共享重试、需求窗口或收缩期限安排一个可复用定时器，最长30秒复查一次，替代固定100ms轮询。Take、补充完成和守护退出仍立即唤醒管理器；默认45秒TTL、fresh keeper、退避、容量及握手次数策略不变。该改动减少无事可做时的管理唤醒，不能据此宣称公网时延下降或减少备用握手；默认TTL仍会产生续期工作。
 
 普通建连、准备 READY 和取用备用连接在交接前都会停止取消回调；若回调已经开始，则等待关闭动作结束，再复查 context。已取消的 setup 返回 context 根错误并清空待交出的连接/读取器，不能把关闭产生的错误误判成可重试的备用故障。成功交接后，setup 的取消不再关闭业务连接；缓冲读取器及其预读负载继续交给转发。
 

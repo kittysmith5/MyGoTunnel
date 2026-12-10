@@ -31,7 +31,8 @@ func LogUDPResult(logger *slog.Logger, resources *datagram.Resources, stage stri
 	}
 	resources.RecordSession(reason, writeFailed, scope)
 	attrs = append(attrs, "transport", "udp", "udp_termination_scope", scope, "udp_tunnel_write_calls", writes.Calls, "udp_tunnel_write_errors", writes.Errors,
-		"udp_tunnel_write_timeouts", writes.Timeouts, "udp_tunnel_write_max_duration", writes.MaxDuration)
+		"udp_tunnel_write_timeouts", writes.Timeouts, "udp_tunnel_write_max_duration", writes.MaxDuration,
+		"udp_tunnel_write_bytes", writes.Bytes)
 	if failed {
 		Failure(logger, stage, err, attrs...)
 		return

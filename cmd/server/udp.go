@@ -93,6 +93,7 @@ func handleUDPTunnelWithDialStarted(tunnelConn net.Conn, reader *bufio.Reader, l
 	requests := datagram.NewQueue(udpFrameQueueSize, maxBytes, maxAge, nil, resources)
 	responses := datagram.NewFairQueue(udpFrameQueueSize, maxBytes, maxAge, resources)
 	tunnelWriter := tunnel.NewDatagramWriter(tunnelConn, queueConfig.WriteTimeout())
+	tunnelReader := tunnel.NewDatagramReader(reader, resources)
 	// All per-target pending queues share a separate session-wide byte budget.
 	pendingBudget := datagram.NewBudget(maxBytes)
 	dnsSlots := make(chan struct{}, udpDNSConcurrency)
@@ -178,7 +179,7 @@ func handleUDPTunnelWithDialStarted(tunnelConn net.Conn, reader *bufio.Reader, l
 		requests.Close()
 		responses.Close()
 		in, out := requests.Stats(), responses.Stats()
-		logging.LogUDPResult(logger, resources, closeStage, closeErr, tunnelWriter.Stats(),
+		logging.LogUDPResult(logger.With(logging.UDPFrameReadAttrs(tunnelReader.Stats())...), resources, closeStage, closeErr, tunnelWriter.Stats(),
 			"target_dial_failures", targetFailures.dial.Load(), "target_dns_failures", targetFailures.dns.Load(),
 			"target_write_failures", targetFailures.write.Load(), "target_read_failures", targetFailures.read.Load(),
 			"upload_datagrams", uploaded.Load(), "download_datagrams", downloaded.Load(),
@@ -198,9 +199,8 @@ func handleUDPTunnelWithDialStarted(tunnelConn net.Conn, reader *bufio.Reader, l
 	workers.Add(2)
 	go func() {
 		defer workers.Done()
-		frames := tunnel.NewDatagramReader(reader, resources)
 		for {
-			packet, err := frames.ReadPacket()
+			packet, err := tunnelReader.ReadPacket()
 			if err != nil {
 				if errors.Is(err, datagram.ErrResourceLimit) {
 					droppedRequests.Add(1)

@@ -296,15 +296,28 @@ func handleClientWithResourcesAndAuthLimiter(parent context.Context, clientConn 
 	clientReader := bufio.NewReader(clientConn)
 	watch := setupwatch.Start(clientConn, clientReader, cancel)
 	session, err := openRemote(ctx, cfg, targetAddr, pool)
+	var secondaryWatchErr error
 	if watchErr := watch.Stop(setupDeadline); watchErr != nil {
 		if session.Conn != nil {
 			closeUnusedRemote(session.Conn)
 		}
-		err = watchErr
+		if err == nil || (errors.Is(err, context.Canceled) && parent.Err() == nil) {
+			// A hard ingress read can cancel remote setup. In that case keep
+			// its concrete cause instead of the derived child cancellation.
+			err = watchErr
+		} else {
+			// Deadline restoration is cleanup: it must not replace an explicit
+			// target result, dial failure, or cancellation of the parent request.
+			secondaryWatchErr = watchErr
+		}
 	}
 	cancel()
 	if err != nil {
 		attrs := append(remoteSessionLogAttrs(session), "socks_duration", socksDuration, "setup_duration", time.Since(startedAt))
+		if secondaryWatchErr != nil {
+			attrs = append(attrs, "setup_watch_close_reason", logging.Reason(secondaryWatchErr))
+			requestLogger.Debug("setup_watch_error", "error", secondaryWatchErr)
+		}
 		logging.Failure(requestLogger, session.Stage, err, attrs...)
 		code := socks5.ReplyCode(err)
 		var typed *tunnel.TargetError

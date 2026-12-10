@@ -16,6 +16,18 @@
 | 公网SOCKS返回内网UDP地址 | 可配置广告host和固定UDP端口范围；只改回复，不改变绑定、来源过滤或路由器规则 |
 | 大目标挤占客户端UDP上行 | 同一总预算内按目标轮转，低积压流可淘汰最大积压流旧包，不抢占已经开始的TLS写入 |
 
+## 2026-12-07 增量
+
+池管理从固定100ms轮询改为单个可复用期限定时器，计算续期、共享重试、需求窗口与收缩的下一期限，最长30秒复查。Take、fill和guard变化仍立即唤醒；默认45秒TTL、fresh keeper、退避、容量及握手策略不变。它减少管理器空转，不承诺线上时延收益；模拟70秒只有2次timer唤醒的用例使用2分钟测试TTL，不能解释为默认配置的总唤醒次数。
+
+客户端setupwatch清理保留真实目标结果、拨号错误与父context取消，次生原因只加固定`setup_watch_close_reason`，详细错误在DEBUG。完整非SOCKS5版本greeting返回固定`ErrNotSOCKS5`并归类`socks_protocol`，保留原错误文本；WARN级别、认证/EOF/超时边界和观察器失败率统计不变。
+
+两端UDP结束日志增加完整读帧数/字节/资源丢弃/最大帧，以及结束时的长度头与正文进度。`udp_tunnel_read_bytes`只累计完整正文，含SOCKS头、不含2B前缀；完整消费的资源丢弃帧也计入frames/bytes/max，partial单列。state为boundary/prefix/body/discard/invalid，只描述本地TLS明文分帧。`udp_tunnel_write_bytes`含framing及错误前部分写入，是Conn.Write接受量，不是ACK或送达量；只在worker退出并join后读统计，不增加读帧热路径分配、逐帧定时器或日志。完整字段表见README。
+
+客户端UDP ready及结束还记录`udp_source_tcp_peer_ip_allowed`（只检查允许IP集合、不检查端口）、`udp_relay_advertisement`（control_local/explicit）与`udp_relay_port_range_configured`。这些字段区分来源声明和入口配置，没有自动切换nat、放宽来源过滤或建立公网映射；零收包不能直接归因来源过滤。运行日志中的真实地址和采样明细不进入仓库文档。
+
+本轮全量普通测试、race、vet和构建通过，新增真实TLS截断帧进度、缓冲归还、部分写字节、客户端根错误及期限唤醒回归，原读帧热路径零分配断言保留。既有NAT来源正确性测试曾在并发套件中超过1秒等待，其现场显示合法包完整往返且本地UDP写入成功、无队列拒绝；测试等待统一到fixture的3秒并保留失败诊断，生产期限与断言不变。这不构成生产大UDP故障已修复或公网性能已改善的证据，本轮没有部署变更。
+
 ## 默认值与配置
 
 客户端新增flag默认值：
@@ -62,4 +74,4 @@ node_dns/node_tcp是原tcp_duration分项，不能重复相加；pool hit前台�
 
 UDP客户端上行仍受256包、默认1MiB/250ms和进程资源预算约束，同目标顺序保留。request_fair_evictions也计入queue_full_drops/dropped_datagrams，不可相加；request_peak_flows只表示非空流峰值。轮转不是字节公平，批次、部分帧、TLS/TCP重传等待仍然存在。
 
-本地全量Go测试、race、vet及构建通过；覆盖取消交接、限速与优先级、legacy逐socket计数、ACK回退、预读/半关闭、低需求续期、DNS预算/共享解析器、UDP广告来源约束和队列回收。这些检查不替代公网双机对照或48～72小时使用观察；本文不声明已部署或线上性能提升。
+2026-11-14改动的本地全量Go测试、race、vet及构建通过；覆盖取消交接、限速与优先级、legacy逐socket计数、ACK回退、预读/半关闭、低需求续期、DNS预算/共享解析器、UDP广告来源约束和队列回收。这是此前版本的验证记录，不能替代12月增量的回归，也不替代公网双机对照或48～72小时使用观察；本文不声明已部署或线上性能提升。

@@ -162,6 +162,8 @@ go build ./cmd/...
 - 30秒stats默认补充RSS/Go堆（alloc/inuse/idle/released）/累计分配/GC/goroutine/FD/CPU；Linux RSS/FD/CPU各有availability，其他平台不能宣称得到不可用指标。FD分批读取且排除自身目录描述符，计数允许并发近似；不启动逐连接或逐包采样，停止仍须join。
 - TCP根故障字段error_operation/error_endpoint/error_errno/error_local_addr/error_remote_addr（text op/endpoint/errno/error_local/error_remote）仅基于既有错误链及端点匹配；readfrom外层不能替代内层读错误，歧义/不明为unknown。只在失败路径收集，不包裹io.Copy端点，不改变根错误、排空、错误级别和字节计数。
 - UDP来源日志每会话仅保留首个拒绝端点及原因，ready允许IP摘要最多8项并输出完整数量；不截断实际filter。first_datagram仍为收到包，first_accepted_datagram为通过来源/格式校验，不表示送达；nat_candidate仅为诊断提示，不放宽strict/nat边界。UDP控制终止与数据故障用udp_termination_scope及udp_control_errors/data_errors细分，原session_errors与互斥终止计数不变；观察器保留relay_failed并补充子计数。
+- UDP ready/结束的udp_source_tcp_peer_ip_allowed只检查TCPpeer IP是否在实际allowIPs中，不检查端口、不表示首包合法；udp_relay_advertisement取control_local/explicit，udp_relay_port_range_configured只报告端口范围配置。仅诊断，不能自动nat、改变来源绑定或建立公网映射。
+- UDP结束增加udp_tunnel_read_frames/bytes/resource_drops/max_frame_bytes/state/prefix_bytes/declared_bytes/partial_bytes。reader单worker所有，Stats仅join后读；frames/bytes/max包含已完整消费的资源丢弃帧，bytes含SOCKS头、不含2B长度前缀，partial单列且不计入bytes。state为boundary/prefix/body/discard/invalid，不是网络包/ACK状态。udp_tunnel_write_bytes为Conn.Write接受字节，包含framing与错误前partial，不保证对端或应用收到。读取热路径不新增分配、逐帧定时器或日志，原资源归还/EOF与截断边界保持。
 
 - 默认 text 必须紧凑英文，不重复 time=/level=/msg=/component=；使用 UTC 完整日期时间 `YYYY-MM-DD HH:MM:SS.mmm`，启动输出 timezone=UTC，C/S 区分两端。JSON 继续使用标准字段和现有长字段名，Duration 为纳秒整数，字节数为原始整数；时间统一 UTC。事件名使用 listening/ready/closed/failed/stats 等短英文。
 - 目标域名/IP:端口和 peer 保留；不解密 HTTPS、不记录 URL 路径、token、私钥、连接码或原始控制报文。文本属性中的控制字符必须转义，写入一次完整记录，并在 With/WithGroup 派生处理器间共享写锁。
@@ -171,6 +173,7 @@ go build ./cmd/...
 - failed 必须包含 stage 与 close_reason/reason；常见系统错误完整链进入 DEBUG，未知错误在 WARN 保留诊断信息。只有真正正常 EOF 才作为 INFO closed，不能把所有 reset/timeout 静默吞掉。
 - 转发失败 failure_phase（text phase）区分 copy 与 half_close，保留根方向；ENOTCONN 分类 closed 仍为 WARN failed，不吞错或更改正常排空语义。
 - SOCKS RFC1929 错误以 auth_rejected/auth_limited/auth_protocol 分类，观察器据固定原因识别认证，不能把所有 stage=socks 都排除。用户名密码、摘要和原始握手仍不得写日志。
+- 完整greeting版本不为5时返回固定ErrNotSOCKS5，保留文本not SOCKS5，Reason用errors.Is归类socks_protocol；半截greeting的EOF/timeout仍是传输错误，认证原因保持，WARN/准入/观察器失败率统计不变，不能按错误文本宽泛归类。
 - 资源状态每 30 秒一条 stats，active 统计 accepted 总数，setup 统计 permit 占用，idle 统计备用，rejected 是准入拒绝累计；计数使用原子操作，Permit Release/TryAcquire 同步更新，监听流程退出时停止并等待定时器。不要用日志计数改变任何连接、认证、超时、重试或半关闭行为。
 - 修改日志需覆盖毫秒与时区、短字段、英文事件、双向字节、ID 关联、根失败方向、分组属性、并发写入、错误详略、资源计数与定时器停止，并同步 README 和本文件。
 - pool_ack_duration（text ack）为协商后命令发送至即时ACK的Duration，JSON纳秒/text毫秒；不含ACK后的目标等待，未协商为0，失败时保留已等待值。它属于control_duration子阶段，不能再与control相加。
@@ -178,6 +181,7 @@ go build ./cmd/...
 - foreground_setup_duration（text foreground）在普通服务端连接从处理入口开始，池命中从完整命令收到后开始；background_auth_duration（background_auth）仅池连接记录先前auth。保留原setup_duration排除idle但含后台auth的兼容语义，不能把两个口径混合做分位数。
 - first_up_duration/first_down_duration表示relay入口到首次可供复制数据，不是HTTP TTFB/应用RTT/送达时间；无数据不输出。DEBUG最多每方向一条first_data，INFO仅结束事件附耗时。观察器保留WriterTo/ReaderFrom、预读、字节数和半关闭，不增逐包日志。
 - 目标拨号失败加错误回复失败只输出一个根failed stage=dial，附reply_failed/reply_close_reason；DEBUG保留次生正文。保留真实拨号错误码/errno，不用期限恢复或回复错误覆盖；target_network只能按真实选定地址标tcp4/tcp6，DNS无目标地址保留tcp。回复仍用独立1秒写期限，成功回复后再清全部控制期限。
+- 客户端setupwatch.Stop清理不得覆盖真实target/dial错误或父context取消；次生原因用setup_watch_close_reason固定分类，正文仅DEBUG setup_watch_error。由watch导致的子context.Canceled且父未取消时，继续采用具体watch错误；读权限交接与Stop/join不变。
 
 ## TLS 握手配置
 
@@ -192,6 +196,8 @@ go build ./cmd/...
 CLI默认-pool-adaptive-idle=true：30秒窗口Take不超过2次进入lowDemand，每30秒向max(1,IdleSize)减1；窗口第3次Take恢复正常Size并允许既有耗尽扩容。Options.AdaptiveIdle结构体零值false保留原API测试行为，不能误当作CLI默认。关闭adaptive后，idle-size默认0才保留Size下限；显式idle-size为1..pool-size，idle-after默认2分钟，无取用达门槛才收缩，首个新请求恢复Size。pool-size=0不能启用非零idle-size。启动记pool_adaptive_idle，stats记pool_low_demand。
 
 客户端默认-pool-size 4/-pool-max 16；正常需求时就绪不超过1则目标+1，最多max，空闲每30秒-1至当前策略下限。max=0或等于size只关闭向上扩张，不关闭adaptive/显式idle收缩；固定容量还需adaptive=false/idle-size=0。超出目标的备用自然到期，交接连接不归池、不因收缩关闭；保留fresh keeper、45秒TTL上限、共享退避和hard max，已有filling可短暂超过新target但不能超过max。Take优先最新READY，旧连接仍guard/TTL；未使用TLS关闭走NetConn避免close_notify阻塞。测试覆盖低需求实际续期工作量、第三次Take恢复、显式下限、取消交接与ACK安全回退，不以实验数据承诺公网P95提升。
+
+manage用单个可复用deadline timer替代100ms ticker：计算未来续期、nextRetry、需求窗口/收缩期限，最长30秒复查；Take/fill/guard仍立即signal。已到期但被filling/最后keeper约束的任务不能触发零间隔忙循环。TTL、freshkeeper、退避、容量及准备握手策略不变；模拟70秒仅2次timer唤醒的用例采用2分钟TTL，不能推广到默认45秒TTL，也不能把timer次数当作全部事件唤醒或线上时延收益。
 
 共享handshake调度器默认rate=16/s、burst=8、concurrent=8、background=2、queue=256、maxwait=10s，对应CLI -handshake-rate/-handshake-burst/-handshake-concurrency/-handshake-background/-handshake-queue/-handshake-max-wait。每run创建一个隐藏cfg.HandshakeScheduler供普通拨号/补池共用；每条socket含legacy重试分别Acquire，池hit不Acquire，AUTH OK即Release，不让目标拨号/READY等待占握手并发。前台优先、同类FIFO，取消退出有界队列，release幂等；排队与节点建连共享原15秒dial及38秒setup预算，不另延长期限。保留stats累计排队/拒绝/取消/等待与当前active/background/waiting；非法参数启动前拒绝。
 

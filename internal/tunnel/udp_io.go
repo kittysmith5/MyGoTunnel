@@ -18,31 +18,49 @@ type DatagramReader struct {
 	reader    *bufio.Reader
 	resources *datagram.Resources
 	size      [2]byte
+	stats     DatagramReadStats
 }
 
 func NewDatagramReader(reader *bufio.Reader, resources *datagram.Resources) *DatagramReader {
-	return &DatagramReader{reader: reader, resources: resources}
+	return &DatagramReader{reader: reader, resources: resources, stats: DatagramReadStats{State: "boundary"}}
 }
 
 func (r *DatagramReader) ReadPacket() (datagram.Packet, error) {
-	if _, err := io.ReadFull(r.reader, r.size[:]); err != nil {
+	r.stats.State = "prefix"
+	r.stats.PrefixBytes, r.stats.DeclaredBytes, r.stats.BodyBytes = 0, 0, 0
+	read, err := io.ReadFull(r.reader, r.size[:])
+	r.stats.PrefixBytes = read
+	if err != nil {
+		if read == 0 && errors.Is(err, io.EOF) {
+			r.stats.State = "boundary"
+		}
 		return datagram.Packet{}, err
 	}
 	n := int(binary.BigEndian.Uint16(r.size[:]))
+	r.stats.DeclaredBytes = n
 	if n == 0 || n > MaxDatagramSize {
+		r.stats.State = "invalid"
 		return datagram.Packet{}, fmt.Errorf("invalid UDP datagram size %d", n)
 	}
+	r.stats.State = "body"
 	p, err := r.resources.Borrow(n)
 	if err != nil {
-		if _, discardErr := r.reader.Discard(n); discardErr != nil {
+		r.stats.State = "discard"
+		discarded, discardErr := r.reader.Discard(n)
+		r.stats.BodyBytes = discarded
+		if discardErr != nil {
 			if errors.Is(discardErr, io.EOF) {
 				discardErr = io.ErrUnexpectedEOF
 			}
 			return datagram.Packet{}, discardErr
 		}
+		r.stats.ResourceDrops++
+		r.complete(n)
 		return datagram.Packet{}, err
 	}
-	if _, err = io.ReadFull(r.reader, p.Data); err != nil {
+	read, err = io.ReadFull(r.reader, p.Data)
+	r.stats.BodyBytes = read
+	if err != nil {
 		p.Release()
 		// EOF is clean only before a frame's prefix. Once the length has
 		// arrived, even a completely absent body is a truncated frame.
@@ -51,11 +69,13 @@ func (r *DatagramReader) ReadPacket() (datagram.Packet, error) {
 		}
 		return datagram.Packet{}, err
 	}
+	r.complete(n)
 	return p, nil
 }
 
 type DatagramWriteStats struct {
 	Calls, Errors, Timeouts uint64
+	Bytes                   uint64 // Accepted by Conn.Write, including framing; not peer ACKs.
 	MaxDuration             time.Duration
 }
 
@@ -78,6 +98,9 @@ func (w *DatagramWriter) Write(p []byte) (int, error) {
 	var n int
 	if err == nil {
 		n, err = w.conn.Write(p)
+	}
+	if n > 0 {
+		w.stats.Bytes += uint64(n)
 	}
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite

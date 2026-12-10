@@ -188,6 +188,17 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 		return
 	}
 	releaseSetup()
+	peerAllowed := false
+	for _, ip := range allowedSources {
+		peerAllowed = peerAllowed || ip.Equal(tcpPeer.IP)
+	}
+	advertisement := "control_local"
+	if cfg.UDPAdvertiseHost != "" {
+		advertisement = "explicit"
+	}
+	logger = logger.With("udp_source_tcp_peer_ip_allowed", peerAllowed,
+		"udp_relay_advertisement", advertisement,
+		"udp_relay_port_range_configured", cfg.UDPRelayPortMin > 0)
 	logger.With(remoteSessionLogAttrs(session)...).Info("ready", "transport", "udp", "remote_addr", cfg.RemoteAddr,
 		"udp_source_policy", cfg.UDPSourceMode(), "udp_relay_port", bound.Port,
 		"udp_advertise_host", cfg.UDPAdvertiseHost,
@@ -217,6 +228,7 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 	responses := datagram.NewQueue(128, maxBytes, maxAge, nil, resources)
 	requests := datagram.NewKeyedQueue(udpFrameQueueSize, maxBytes, maxAge, resources)
 	tunnelWriter := tunnel.NewDatagramWriter(remoteConn, cfg.WriteTimeout())
+	tunnelReader := tunnel.NewDatagramReader(reader, resources)
 	var uploaded atomic.Uint64
 	var downloaded atomic.Uint64
 	var dropped atomic.Uint64
@@ -249,7 +261,7 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 				"udp_source_rejected_matches_tcp_peer", sameIP,
 				"udp_source_nat_candidate", cfg.UDPSourceMode() == "strict" && sameIP && (firstRejectedReason == "ip" || firstRejectedReason == "port")}
 		}
-		endLogger := logger.With(sourceAttrs...)
+		endLogger := logger.With(sourceAttrs...).With(logging.UDPFrameReadAttrs(tunnelReader.Stats())...)
 		logging.LogUDPResult(endLogger, resources, closeStage, closeErr, tunnelWriter.Stats(), "upload_datagrams", uploaded.Load(), "download_datagrams", downloaded.Load(),
 			"received_datagrams", received, "source_ip_drops", sourceIPDrops, "source_port_drops", sourcePortDrops,
 			"source_binding_drops", bindingDrops, "invalid_datagrams", invalidDrops, "oversized_datagrams", oversizedDrops,
@@ -286,9 +298,8 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 	}()
 	go func() {
 		defer workers.Done()
-		frames := tunnel.NewDatagramReader(reader, resources)
 		for {
-			response, err := frames.ReadPacket()
+			response, err := tunnelReader.ReadPacket()
 			if err != nil {
 				if errors.Is(err, datagram.ErrResourceLimit) {
 					dropped.Add(1)

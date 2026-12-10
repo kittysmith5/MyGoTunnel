@@ -13,6 +13,10 @@ import (
 
 type Credentials struct{ Username, Password string }
 
+// ErrNotSOCKS5 identifies a fully read greeting with a different version.
+// Keep transport EOFs and timeouts separate from this protocol diagnosis.
+var ErrNotSOCKS5 = errors.New("not SOCKS5")
+
 var ErrAuthRejected = errors.New("SOCKS5 authentication rejected")
 var ErrAuthLimited = errors.New("SOCKS5 authentication rate limited")
 var ErrAuthProtocol = errors.New("invalid SOCKS5 authentication protocol")
@@ -85,7 +89,7 @@ func HandshakeWithCredentialProvider(conn net.Conn, provider func() []*Credentia
 	nMethods := int(header[1])
 
 	if ver != 0x05 {
-		return timings, errors.New("not SOCKS5")
+		return timings, ErrNotSOCKS5
 	}
 
 	methods := make([]byte, nMethods)

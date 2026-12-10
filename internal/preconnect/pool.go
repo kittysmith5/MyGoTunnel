@@ -93,8 +93,9 @@ func (p *Pool) signal() {
 }
 func (p *Pool) manage() {
 	defer p.wg.Done()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
 	for {
 		var retired *Entry
 		var jobs []*Entry
@@ -129,6 +130,7 @@ func (p *Pool) manage() {
 				p.wg.Add(1)
 			}
 		}
+		next := p.nextManageWakeLocked(now)
 		p.mu.Unlock()
 		if retired != nil {
 			closeUnused(retired.Conn)
@@ -137,13 +139,83 @@ func (p *Pool) manage() {
 		for _, old := range jobs {
 			go p.fill(old)
 		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(max(0, time.Until(next)))
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-p.wake:
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
+}
+
+// nextManageWakeLocked runs after a management pass has acted on due work.
+// Fills, guards and Take signal immediately; the timer only covers future
+// deadlines that cannot produce their own signal. Ignore already-due blocked
+// work instead of repeatedly waking while a fill or the last keeper owns it.
+func (p *Pool) nextManageWakeLocked(now time.Time) time.Time {
+	next := now.Add(30 * time.Second)
+	consider := func(at time.Time) {
+		if at.After(now) && at.Before(next) {
+			next = at
+		}
+	}
+	consider(p.nextRetry)
+	if p.opts.AdaptiveIdle {
+		consider(p.demandStart.Add(30 * time.Second))
+	}
+
+	// Ordinary excess capacity shrinks after 30 quiet seconds. The explicit
+	// idle floor additionally waits for IdleAfter; low demand has no quiet gate.
+	shrinkAt := p.lastShrink.Add(30 * time.Second)
+	if !p.opts.AdaptiveIdle || !p.lowDemand {
+		if quietAt := p.lastDemand.Add(30 * time.Second); quietAt.After(shrinkAt) {
+			shrinkAt = quietAt
+		}
+	}
+	if p.opts.AdaptiveIdle && p.lowDemand {
+		if p.target > max(1, p.opts.IdleSize) {
+			consider(shrinkAt)
+		}
+	} else {
+		if p.target > p.opts.Size {
+			consider(shrinkAt)
+		}
+		if p.opts.IdleSize > 0 && p.target > p.opts.IdleSize {
+			if idleAt := p.lastDemand.Add(p.opts.IdleAfter); idleAt.After(shrinkAt) {
+				shrinkAt = idleAt
+			}
+			consider(shrinkAt)
+		}
+	}
+
+	// Existing fills complete with a signal. A one-entry pool at its hard cap
+	// cannot replace its final keeper proactively; the guard signals at expiry.
+	if p.filling != 0 || now.Before(p.nextRetry) || (len(p.idle) == 1 && p.opts.MaxSize == 1) {
+		return next
+	}
+	if len(p.idle) > p.target {
+		// Surplus connections renew only when no fresh keeper remains, hence
+		// the latest refresh boundary rather than each already-stale surplus.
+		var lastFresh time.Time
+		for _, entry := range p.idle {
+			if entry.refreshAt.After(lastFresh) {
+				lastFresh = entry.refreshAt
+			}
+		}
+		consider(lastFresh)
+	} else {
+		for _, entry := range p.idle {
+			consider(entry.refreshAt)
+		}
+	}
+	return next
 }
 
 // Failures share a cooldown window, so parallel failures cannot multiply
