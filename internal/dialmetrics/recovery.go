@@ -149,12 +149,8 @@ func DialWithOptions(ctx context.Context, dialer *net.Dialer, network, address s
 			return nil, total, err
 		}
 		if attempt > 0 {
-			if err := recoveryBackoff(ctx); err != nil {
-				return nil, total, err
-			}
-			if err := contextBudgetError(ctx); err != nil {
-				return nil, total, err
-			}
+			// Each attempt uses a different resolver. The delay used for a
+			// retry against the same resolver only consumes recovery budget here.
 		}
 		current := *dialer
 		if attempt > 0 {
@@ -166,17 +162,17 @@ func DialWithOptions(ctx context.Context, dialer *net.Dialer, network, address s
 			total.DNSRetries++
 			total.DNSFallbacks++
 		}
-		conn, timing, err := dialDNSBounded(ctx, current.DialContext, network, address, stageTimeout)
+		conn, timing, dialErr := dialDNSBounded(ctx, current.DialContext, network, address, stageTimeout)
 		total.DNS += timing.DNS
 		total.TCP += timing.TCP
-		if err == nil {
+		if dialErr == nil {
 			return conn, total, nil
 		}
 		if err := contextBudgetError(ctx); err != nil {
-			return nil, total, err
+			return nil, total, preserveDNSDeadline(err, dialErr)
 		}
-		if !retryableDNS(err) || attempt >= len(options.FallbackServers) {
-			return nil, total, err
+		if !retryableDNS(dialErr) || attempt >= len(options.FallbackServers) {
+			return nil, total, dialErr
 		}
 	}
 }
@@ -191,15 +187,12 @@ func contextBudgetError(ctx context.Context) error {
 	return nil
 }
 
-func recoveryBackoff(ctx context.Context) error {
-	t := time.NewTimer(dnsRetryDelay)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return contextBudgetError(ctx)
-	case <-t.C:
-		return contextBudgetError(ctx)
+func preserveDNSDeadline(budgetErr, dialErr error) error {
+	var dns *net.DNSError
+	if errors.Is(budgetErr, context.DeadlineExceeded) && errors.As(dialErr, &dns) && dns.IsTimeout {
+		return errors.Join(budgetErr, dialErr)
 	}
+	return budgetErr
 }
 
 // dnsPhase synchronizes timer completion with DNSDone, so a late timeout
@@ -288,7 +281,7 @@ func dialDNSBounded(parent context.Context, dial dialFunc, network, address stri
 		if conn != nil {
 			conn.Close()
 		}
-		return nil, timing, parentErr
+		return nil, timing, preserveDNSDeadline(parentErr, err)
 	}
 	if expired {
 		if conn != nil {

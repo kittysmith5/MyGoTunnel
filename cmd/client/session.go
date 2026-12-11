@@ -20,20 +20,21 @@ var errTargetRejected = tunnel.ErrConnectRejected
 var errAuthRejected = tunnel.ErrAuthRejected
 
 type remoteSession struct {
-	Conn                  net.Conn
-	Reader                *bufio.Reader
-	Dial                  utlsconn.DialTimings
-	ControlDuration       time.Duration
-	HandshakeWait         time.Duration
-	PoolAcquireDuration   time.Duration
-	PoolEntryAge          time.Duration
-	PoolFallbackReason    string
-	PoolFallbackStage     string
-	PoolLocalAddr         string
-	PoolRemoteAddr        string
-	AckDuration           time.Duration
-	PoolHit, PoolFallback bool
-	Stage                 string
+	Conn                   net.Conn
+	Reader                 *bufio.Reader
+	Dial                   utlsconn.DialTimings
+	ControlDuration        time.Duration
+	HandshakeWait          time.Duration
+	HandshakeWaitBreakdown handshake.QueueWait
+	PoolAcquireDuration    time.Duration
+	PoolEntryAge           time.Duration
+	PoolFallbackReason     string
+	PoolFallbackStage      string
+	PoolLocalAddr          string
+	PoolRemoteAddr         string
+	AckDuration            time.Duration
+	PoolHit, PoolFallback  bool
+	Stage                  string
 }
 
 func controlDeadline(ctx context.Context) time.Time {
@@ -119,8 +120,9 @@ func openRemoteCommand(ctx context.Context, cfg *config.ClientConfig, target str
 	if scheduler == nil {
 		scheduler = handshake.FromContext(ctx)
 	}
-	release, wait, gateErr := scheduler.Acquire(dialCtx, false)
+	release, wait, breakdown, gateErr := scheduler.AcquireMeasured(dialCtx, false)
 	session.HandshakeWait = wait
+	session.HandshakeWaitBreakdown = breakdown
 	if gateErr != nil {
 		cancel()
 		return session, gateErr

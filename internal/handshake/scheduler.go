@@ -41,6 +41,19 @@ type Stats struct {
 	Active, Waiting, BackgroundActive                  int
 	Foreground, Background, Queued, Rejected, Canceled uint64
 	Wait, MaxWait                                      time.Duration
+	WaitBreakdown                                      QueueWait
+}
+
+// QueueWait attributes each waiting interval to the first gate preventing
+// admission when the scheduler evaluated it: order, capacity, then rate.
+type QueueWait struct {
+	Order, Capacity, Rate time.Duration
+}
+
+func (w *QueueWait) add(other QueueWait) {
+	w.Order += other.Order
+	w.Capacity += other.Capacity
+	w.Rate += other.Rate
 }
 
 func New(o Options) *Scheduler {
@@ -76,8 +89,14 @@ func (s *Scheduler) head() *waiter {
 // renewals; at most Background already-running renewals can occupy slots.
 // It starts no worker goroutine and is bounded by both caller and local deadline.
 func (s *Scheduler) Acquire(ctx context.Context, background bool) (func(), time.Duration, error) {
+	release, wait, _, err := s.AcquireMeasured(ctx, background)
+	return release, wait, err
+}
+
+func (s *Scheduler) AcquireMeasured(ctx context.Context, background bool) (func(), time.Duration, QueueWait, error) {
+	var breakdown QueueWait
 	if s == nil {
-		return func() {}, 0, ctx.Err()
+		return func() {}, 0, breakdown, ctx.Err()
 	}
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.opts.MaxWait)
@@ -85,12 +104,12 @@ func (s *Scheduler) Acquire(ctx context.Context, background bool) (func(), time.
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		s.mu.Unlock()
-		return nil, 0, err
+		return nil, 0, breakdown, err
 	}
 	if len(s.queue) >= s.opts.Queue {
 		s.stats.Rejected++
 		s.mu.Unlock()
-		return nil, 0, ErrFull
+		return nil, 0, breakdown, ErrFull
 	}
 	w := &waiter{background}
 	s.queue = append(s.queue, w)
@@ -104,11 +123,12 @@ func (s *Scheduler) Acquire(ctx context.Context, background bool) (func(), time.
 				s.stats.Queued++
 			}
 			s.stats.Wait += wait
+			s.stats.WaitBreakdown.add(breakdown)
 			s.stats.MaxWait = max(s.stats.MaxWait, wait)
 			s.stats.Canceled++
 			s.wake()
 			s.mu.Unlock()
-			return nil, wait, err
+			return nil, wait, breakdown, err
 		}
 		now := time.Now()
 		s.tokens = min(float64(s.opts.Burst), s.tokens+now.Sub(s.last).Seconds()*float64(s.opts.Rate))
@@ -129,6 +149,7 @@ func (s *Scheduler) Acquire(ctx context.Context, background bool) (func(), time.
 			if queued {
 				wait = time.Since(started)
 				s.stats.Wait += wait
+				s.stats.WaitBreakdown.add(breakdown)
 				s.stats.MaxWait = max(s.stats.MaxWait, wait)
 			}
 			s.wake()
@@ -141,7 +162,7 @@ func (s *Scheduler) Acquire(ctx context.Context, background bool) (func(), time.
 				}
 				s.wake()
 				s.mu.Unlock()
-			}), wait, nil
+			}), wait, breakdown, nil
 		}
 		if !queued {
 			queued = true
@@ -164,6 +185,15 @@ func (s *Scheduler) Acquire(ctx context.Context, background bool) (func(), time.
 			timer.Stop()
 		}
 		s.mu.Lock()
+		elapsed := time.Since(now)
+		switch {
+		case !head:
+			breakdown.Order += elapsed
+		case !capacity:
+			breakdown.Capacity += elapsed
+		default:
+			breakdown.Rate += elapsed
+		}
 	}
 }
 func (s *Scheduler) Stats() Stats {

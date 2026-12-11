@@ -248,6 +248,7 @@ UDP 结束记录首个根因的 `stage` / `close_reason`，包括 udp_control、
 | node_tcp | node_tcp_duration | 客户端节点首次 TCP 地址尝试到拨号返回，包含双栈回退等待 |
 | tls | tls_duration | 客户端 TLS 握手 |
 | hwait | handshake_queue_duration | 新 TLS 连接等待共享握手调度名额，池命中为 0 |
+| horder/hcap/hrate | handshake_queue_order_duration / handshake_queue_capacity_duration / handshake_queue_rate_duration | 每次重新检查时按队列顺序、并发名额、限速令牌的顺序记录首个阻塞条件。每段时间只计一次，30 秒 stats 另汇总前后台等待 |
 | take | pool_acquire_duration | 取用备用连接 |
 | pool_age | pool_entry_age | 被取用连接从完成 READY 到本次取用的年龄 |
 | ack | pool_ack_duration | 已协商预连接的命令发送到即时ACK耗时；失败时包含该阶段等待，未协商为0 |
@@ -378,7 +379,7 @@ JSON 保留标准 time/level/msg/component 和现有长字段名，例如 client
 }
 ```
 
-未配置备用列表时使用标准解析器，不联系任何新增公共解析器；UDP本轮接入统一拨号 helper 后，也具有临时DNS错误最多一次、间隔100ms的有界重试，不能视作原UDP拨号行为完全不变。未启用备用时没有新增DNS阶段期限，单独配置非零期限会拒绝启动。列表最多4个唯一的 IP:数字端口，不接受需引导解析的主机名或 URL；启用时阶段期限0/缺省取1500ms，非零范围100～10000ms。系统 DNS 首先尝试，只有 DNS 超时/临时失败才按列表切换，每次切换前等待100ms；NXDOMAIN、TCP失败和父期限耗尽不切换。阶段计时只覆盖实际 DNS 查找，DNS完成后停止并等待定时回调，不能延续到TCP阶段。所有尝试仍共用原总拨号预算，不重启目标TCP或重放负载。
+未配置备用列表时使用标准解析器，遇临时 DNS 错误最多重试一次，间隔 100ms。未启用备用时没有新增 DNS 阶段期限，单独配置非零期限会拒绝启动。列表最多 4 个唯一的 IP:数字端口。启用时阶段期限缺省为 1500ms，非零范围为 100～10000ms。系统 DNS 首先尝试，DNS 超时或临时失败时立即切到下一个解析器。NXDOMAIN、TCP 失败和总期限耗尽会结束拨号。DNS 计时在查找完成后停止，所有解析及目标拨号共用原总预算。若查找耗尽总期限，错误同时保留 DNS 超时与总期限原因。
 
 服务端每次 run 通过 `PrepareOptions` 编译并共享解析器给 TCP/UDP 目标拨号，保留标准 `net.Resolver` 对并发相同查找的合并（singleflight），不增加地址或负结果缓存、不强制 IPv4、不自行顺序拨 IP。该策略不改变客户端节点DNS或SOCKS来源域名解析，也不能通过证书 SIGHUP 热更新；改变 DNS 配置须重新启动。`dns_fallback_count` 只计实际启动的备用解析器尝试；UDP每目标拨号在DEBUG记录，不逐包刷日志。
 

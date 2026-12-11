@@ -80,6 +80,7 @@ var shortKeys = map[string]string{
 	"first_data_duration": "first", "first_up_duration": "first_up", "first_down_duration": "first_down",
 	"pool_entry_age": "pool_age", "pool_fallback_reason": "fallback_reason", "pool_fallback_stage": "fallback_stage",
 	"handshake_queue_duration": "hwait", "dns_fallback_count": "dns_fallback",
+	"handshake_queue_order_duration": "horder", "handshake_queue_capacity_duration": "hcap", "handshake_queue_rate_duration": "hrate",
 	"foreground_setup_duration": "foreground", "background_auth_duration": "background_auth",
 	"control_duration": "ctl", "pool_acquire_duration": "take", "setup_duration": "total",
 	"auth_duration": "auth", "target_dial_duration": "dial", "connect_duration": "connect",

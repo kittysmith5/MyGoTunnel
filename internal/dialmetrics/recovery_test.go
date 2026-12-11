@@ -204,19 +204,49 @@ func TestRecoveryAttemptsShareOriginalBudget(t *testing.T) {
 			primary := startTestDNS(t, "silent", nil)
 			fallback := startTestDNS(t, "silent", nil)
 			unused := startTestDNS(t, "answer", net.IPv4(127, 0, 0, 1))
-			dialer := &net.Dialer{Resolver: primary.resolver(), Timeout: 250 * time.Millisecond}
+			dialer := &net.Dialer{Resolver: primary.resolver(), Timeout: 350 * time.Millisecond}
 			if useDeadline {
 				dialer.Timeout = time.Second
-				dialer.Deadline = time.Now().Add(250 * time.Millisecond)
+				dialer.Deadline = time.Now().Add(350 * time.Millisecond)
 			}
 			started := time.Now()
 			_, timings, err := DialWithOptions(context.Background(), dialer, "tcp4", "budget.alpha.test.:443",
-				Options{FallbackServers: []string{fallback.addr, unused.addr}, DNSStageTimeout: 100 * time.Millisecond})
+				Options{FallbackServers: []string{fallback.addr, unused.addr}, DNSStageTimeout: 200 * time.Millisecond})
 			if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) >= 600*time.Millisecond ||
 				timings.DNSFallbacks != 1 || timings.DNSRetries != 1 || unused.calls.Load() != 0 {
 				t.Fatalf("elapsed=%v err=%v timings=%+v unused=%d", time.Since(started), err, timings, unused.calls.Load())
 			}
 		})
+	}
+}
+
+func TestResolverFailoverDoesNotWaitForSameResolverBackoff(t *testing.T) {
+	listener, port := testTCPListener(t, "tcp4")
+	defer listener.Close()
+	primary := startTestDNS(t, "silent", nil)
+	fallback := startTestDNS(t, "answer", net.IPv4(127, 0, 0, 1))
+	conn, timings, err := DialWithOptions(context.Background(),
+		&net.Dialer{Resolver: primary.resolver(), Timeout: 375 * time.Millisecond},
+		"tcp4", "fallback-no-backoff.alpha.test.:"+port,
+		Options{FallbackServers: []string{fallback.addr}, DNSStageTimeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("backup must be able to connect in the remaining budget: %v", err)
+	}
+	defer conn.Close()
+	if timings.DNSFallbacks != 1 {
+		t.Fatal(timings)
+	}
+}
+
+func TestDNSDeadlinePreservesBothCauses(t *testing.T) {
+	dns := &net.DNSError{Err: "query timed out", IsTimeout: true}
+	err := preserveDNSDeadline(context.DeadlineExceeded, dns)
+	var got *net.DNSError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &got) || got != dns {
+		t.Fatalf("lost DNS or deadline cause: %v", err)
+	}
+	if err := preserveDNSDeadline(context.Canceled, dns); err != context.Canceled {
+		t.Fatalf("cancellation changed: %v", err)
 	}
 }
 

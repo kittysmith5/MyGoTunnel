@@ -145,3 +145,49 @@ func TestValidateHandshakeOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueWaitDistinguishesCapacityAndRate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hold bool
+	}{
+		{"capacity", true},
+		{"rate", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Options{Rate: 1, Burst: 1, Concurrent: 1, Background: 1, Queue: 4, MaxWait: time.Second})
+			release, _, err := s.Acquire(context.Background(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			if !tc.hold {
+				release()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			type observation struct {
+				total time.Duration
+				wait  QueueWait
+				err   error
+			}
+			waited := make(chan observation, 1)
+			go func() {
+				release, total, wait, err := s.AcquireMeasured(ctx, false)
+				if release != nil {
+					release()
+				}
+				waited <- observation{total, wait, err}
+			}()
+			waitFor(t, func() bool { return s.Stats().Waiting == 1 })
+			cancel()
+			got := <-waited
+			if !errors.Is(got.err, context.Canceled) || s.Stats().WaitBreakdown != got.wait || got.wait.Order != 0 {
+				t.Fatalf("unexpected observation: %+v, stats=%+v", got, s.Stats())
+			}
+			if got.wait.Capacity+got.wait.Rate <= 0 || got.wait.Capacity+got.wait.Rate > got.total || (got.wait.Capacity > 0) != tc.hold {
+				t.Fatalf("wrong gate attribution: %+v", got)
+			}
+		})
+	}
+}

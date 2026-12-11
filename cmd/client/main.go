@@ -205,7 +205,8 @@ func runContext(ctx context.Context, grace time.Duration, configPath string, log
 		}
 		stats := cfg.HandshakeScheduler.Stats()
 		attrs := append([]any{"auth_rate_limited", authLimiter.Limited(), "active_connections", metrics.Open.Load(), "max_connections", opts.maxConnections, "setup_connections", metrics.Setup.Load(), "max_setup", maxSetup, "idle_connections", idle, "max_idle", ps.Max, "rejected", metrics.Rejected.Load(), "pool_hits", ps.Hits, "pool_misses", ps.Misses, "pool_fallbacks", ps.Fallbacks, "pool_hit_rate", ps.HitRate, "pool_target", ps.Target, "pool_filling", ps.Filling, "pool_low_demand", ps.LowDemand, "pool_renewed", ps.Renewed, "pool_retry", ps.Retry}, logging.UDPResourceAttrs(resources)...)
-		return append(attrs, "handshake_active", stats.Active, "handshake_background_active", stats.BackgroundActive, "handshake_waiting", stats.Waiting, "handshake_foreground", stats.Foreground, "handshake_background", stats.Background, "handshake_queued", stats.Queued, "handshake_rejected", stats.Rejected, "handshake_canceled", stats.Canceled, "handshake_wait_duration", stats.Wait, "handshake_max_wait_duration", stats.MaxWait)
+		return append(attrs, "handshake_active", stats.Active, "handshake_background_active", stats.BackgroundActive, "handshake_waiting", stats.Waiting, "handshake_foreground", stats.Foreground, "handshake_background", stats.Background, "handshake_queued", stats.Queued, "handshake_rejected", stats.Rejected, "handshake_canceled", stats.Canceled, "handshake_wait_duration", stats.Wait, "handshake_max_wait_duration", stats.MaxWait,
+			"handshake_wait_order_duration", stats.WaitBreakdown.Order, "handshake_wait_capacity_duration", stats.WaitBreakdown.Capacity, "handshake_wait_rate_duration", stats.WaitBreakdown.Rate)
 	})
 	defer stopStats()
 	return admission.ServeContext(ctx, grace, ln, maxSetup, opts.maxConnections, func(conn net.Conn, permit *admission.Permit) {

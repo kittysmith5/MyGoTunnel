@@ -205,7 +205,7 @@ manage用单个可复用deadline timer替代100ms ticker：计算未来续期、
 
 服务端 ready 与拨号失败日志包含 `dns_duration`（text: dns）、`target_tcp_duration`（text: target_tcp）、`dns_retry_count`（text: dns_retry）及 `target_dial_duration`（dial，DNS+TCP总墙钟耗时）。通过标准库 httptrace 观察 net.Dialer，不自行解析再顺序拨 IP，保留系统解析器和IPv4/IPv6并行回退。临时 DNS 错误或 DNS 超时最多重试一次，等待100ms并受原连接 deadline 约束；NXDOMAIN 不重试。日志 close_reason 对 DNS 区分 dns_not_found、dns_timeout、dns_temporary 和其他 dns。各次尝试的 DNS/TCP 时间累加；IP字面量dns=0。TCP从首次地址尝试到拨号返回，包含双栈回退等待，不能把并发尝试分别相加。DNS时间包含系统解析器处理，不能当作纯公网DNS RTT；两个子阶段之和与总耗时可有调度开销差异。不引入DNS缓存。
 
-显式DNS恢复用PrepareOptions每run编译一次并在TCP/UDP目标间共享，只复用标准net.Resolver的并发查找合并singleflight，不增加正/负缓存。阶段计时从DNSStart到DNSDone，停止须join，迟到回调不能取消TCP/成功连接；每次切换前100ms退避，父context/Dialer.Timeout/Deadline取最早且全部尝试共享。dns_retry_count/dns_fallback_count只计真实启动尝试，UDP只在每目标拨号DEBUG记录，不逐包记录。配置切片拷贝且编译结果不可变，SIGHUP仍只允许证书变化，DNS配置变化拒绝热加载；不得借证书轮换偷偷更新解析策略。
+显式 DNS 恢复用 PrepareOptions 每次运行编译一次并在 TCP/UDP 目标间共享，复用标准 net.Resolver 的并发查找合并。阶段计时从 DNSStart 到 DNSDone，停止须 join。DNS 超时或临时失败立即切到备用解析器，父 context、Dialer.Timeout 和 Deadline 取最早且全部尝试共享。遇到总期限时保留已确定的 DNS 超时原因，父取消仍返回取消。dns_retry_count/dns_fallback_count 只计真实启动尝试，UDP 拨号诊断仅记每个目标。编译后的解析策略不可变，SIGHUP 只热加载证书。
 
 ## 大流量吞吐基准
 
