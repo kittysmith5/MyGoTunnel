@@ -32,6 +32,7 @@ type Result struct {
 	FailureDirection string
 	FailurePhase     string
 	Fault            Fault
+	Tunnel           TunnelDiagnostics
 }
 
 type closeWriter interface {
@@ -62,20 +63,51 @@ func CopyBidirectional(a net.Conn, aReader io.Reader, b net.Conn, bReader io.Rea
 // is canceled. Cancellation force-closes BOTH transports and waits for workers;
 // callers should supply a grace-expiry context rather than process cancellation.
 func CopyBidirectionalContext(ctx context.Context, a net.Conn, aReader io.Reader, b net.Conn, bReader io.Reader) Result {
-	return copyObserved(ctx, a, aReader, b, bReader, nil)
+	return copyObserved(ctx, a, aReader, b, bReader, nil, nil, false)
 }
 
 // CopyBidirectionalObservedContext emits at most one first-data observation in
 // each direction, relative to relay entry. Prebuffered data is already available.
 func CopyBidirectionalObservedContext(ctx context.Context, a net.Conn, aReader io.Reader, b net.Conn, bReader io.Reader, observe func(string, time.Duration)) Result {
-	return copyObserved(ctx, a, aReader, b, bReader, observe)
+	return copyObserved(ctx, a, aReader, b, bReader, observe, nil, false)
 }
-func copyObserved(ctx context.Context, a net.Conn, aReader io.Reader, b net.Conn, bReader io.Reader, observe func(string, time.Duration)) Result {
+
+// CopyBidirectionalTunnelContext observes the TLS leg. tunnelOnA identifies
+// the endpoint independently of the direction names used for transfer totals.
+func CopyBidirectionalTunnelContext(ctx context.Context, a net.Conn, aReader io.Reader, b net.Conn, bReader io.Reader, observe func(string, time.Duration), tunnelOnA bool) Result {
+	conn := b
+	if tunnelOnA {
+		conn = a
+	}
+	o := &tunnelObservation{conn: conn, baseline: tcpSnapshot(conn)}
+	return copyObserved(ctx, a, aReader, b, bReader, observe, o, tunnelOnA)
+}
+
+func copyObserved(ctx context.Context, a net.Conn, aReader io.Reader, b net.Conn, bReader io.Reader, observe func(string, time.Duration), tunnel *tunnelObservation, tunnelOnA bool) Result {
 	resultCh := make(chan copyResult, 2)
 
 	started := time.Now()
-	go copyDirectionObserved(resultCh, directionAToB, b, aReader, started, observe)
-	go copyDirectionObserved(resultCh, directionBToA, a, bReader, started, observe)
+	copyObservedDirection := func(direction direction, dst net.Conn, src io.Reader, writesTunnel bool) {
+		var writer io.Writer = dst
+		onFirst := observe
+		if tunnel != nil {
+			if writesTunnel {
+				writer = tunnelWriter{dst, &tunnel.diagnostics}
+			} else {
+				onFirst = func(dir string, elapsed time.Duration) {
+					if tunnel.baseline.ok {
+						tunnel.firstRead = tcpSnapshot(tunnel.conn)
+					}
+					if observe != nil {
+						observe(dir, elapsed)
+					}
+				}
+			}
+		}
+		copyDirectionWithWriter(resultCh, direction, dst, writer, src, started, onFirst)
+	}
+	go copyObservedDirection(directionAToB, b, aReader, !tunnelOnA)
+	go copyObservedDirection(directionBToA, a, bReader, tunnelOnA)
 
 	aborted := false
 	var abortErr error
@@ -119,6 +151,9 @@ func copyObserved(ctx context.Context, a net.Conn, aReader io.Reader, b net.Conn
 		result.Err = directionError(second)
 	}
 	result.Err = errors.Join(result.Err, abortErr)
+	if tunnel != nil {
+		result.Tunnel = tunnel.finish()
+	}
 
 	return result
 }
@@ -143,12 +178,16 @@ func copyDirection(resultCh chan<- copyResult, direction direction, dst net.Conn
 	copyDirectionObserved(resultCh, direction, dst, src, time.Now(), nil)
 }
 func copyDirectionObserved(resultCh chan<- copyResult, direction direction, dst net.Conn, src io.Reader, started time.Time, observe func(string, time.Duration)) {
+	copyDirectionWithWriter(resultCh, direction, dst, dst, src, started, observe)
+}
+
+func copyDirectionWithWriter(resultCh chan<- copyResult, direction direction, dst net.Conn, writer io.Writer, src io.Reader, started time.Time, observe func(string, time.Duration)) {
 	first := firstCopy{started: started}
 	if observe != nil {
 		first.notify = func(d time.Duration) { observe(directionName(direction), d) }
 		src = firstReader{src, &first}
 	}
-	written, copyErr := io.Copy(dst, src)
+	written, copyErr := io.Copy(writer, src)
 	var shutdownErr error
 	if copyErr == nil {
 		shutdownErr = closeWrite(dst)

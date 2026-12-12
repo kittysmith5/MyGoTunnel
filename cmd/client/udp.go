@@ -13,6 +13,7 @@ import (
 	"mygotunnel/internal/preconnect"
 	"mygotunnel/internal/socks5"
 	"mygotunnel/internal/tunnel"
+	"mygotunnel/internal/utlsconn"
 	"net"
 	"net/netip"
 	"strconv"
@@ -162,6 +163,9 @@ func handleUDPAssociateWithResolver(parent context.Context, clientConn net.Conn,
 	}
 	remoteConn, reader := session.Conn, session.Reader
 	defer remoteConn.Close()
+	if id := utlsconn.ConnectionID(remoteConn); id != "" {
+		logger = logger.With("tunnel_id", id)
+	}
 	select {
 	case <-controlDone:
 		return

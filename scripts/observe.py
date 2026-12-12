@@ -19,26 +19,56 @@ def percentile(hist,q):
   if count>=cutoff: return value
 
 
+DURATION_FIELDS = dict(
+ total='setup_duration', foreground='foreground_setup_duration',
+ first_up='first_up_duration', first_down='first_down_duration',
+ hwait='handshake_queue_duration', horder='handshake_queue_order_duration',
+ hcap='handshake_queue_capacity_duration', hrate='handshake_queue_rate_duration',
+ dns='dns_duration', tunnel_first_write_duration='tunnel_first_write_duration',
+)
+POOLS = ('hit', 'miss', 'fallback')
+
+
+def add_duration(hist, duration):
+ if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration) and duration >= 0:
+  hist[min(60001, math.ceil(duration / 1e6))] += 1
+
+
+def latency_summary(hist):
+ return dict(samples=sum(hist.values()), p50_ms=percentile(hist,.50), p95_ms=percentile(hist,.95), p99_ms=percentile(hist,.99))
+
+
+def connection_group(fields):
+ transport = 'udp' if fields.get('transport') == 'udp' else 'tcp'
+ pool = fields.get('pool')
+ if pool not in POOLS:
+  flag = fields.get('pool_hit', fields.get('pool_connection'))
+  pool = 'fallback' if fields.get('pool_fallback') is True else 'hit' if flag is True else 'miss' if flag is False else 'unknown'
+ return transport, pool
+
+
 def parse_message(message):
  try:
   fields=json.loads(message)
   if isinstance(fields,dict): return fields
  except (ValueError,TypeError): pass
- match=re.search(r'^\S+ \S+ \S+ [CS] (ready|failed|closed|stats)\b',message)
+ match=re.search(r'^\S+ \S+ \S+ ([CS]) (ready|failed|closed|stats)\b',message)
  if not match: return {}
- fields={'msg':match.group(1)}
+ fields={'msg':match.group(2), 'component': 'server' if match.group(1) == 'S' else 'client'}
  aliases={'id':'connection_id','phase':'failure_phase','reason':'close_reason'}
  for key,value in re.findall(r'\b([a-zA-Z_]\w*)=([^\s]+)',message):
-  if key in ('id','stage','phase','reason','udp_termination_scope'):
+  if key in ('id','stage','phase','reason','udp_termination_scope','transport','pool','tunnel_id'):
    fields[aliases.get(key,key)]=value
+  elif (key in DURATION_FIELDS or key.startswith('handshake_wait_')) and re.fullmatch(r'\d+(?:\.\d+)?ms', value):
+   fields[DURATION_FIELDS.get(key, key)] = float(value[:-2]) * 1e6
   elif key in ('rss_available','fd_available','cpu_available') and value in ('true','false'):
    fields[key]=value=='true'
+  elif key == 'dns_fallback' and value.isdigit():
+   fields['dns_fallback_count'] = int(value)
   elif re.fullmatch(r'\d+(?:\.\d+)?(?:/\d+)?',value):
    number,_,limit=value.partition('/')
    fields[key]=float(number) if '.' in number else int(number)
    if limit: fields[key+'_limit']=int(limit)
- match=re.search(r'\btotal=([0-9.]+)ms',message)
- if match: fields['setup_duration']=float(match.group(1))*1e6
  return fields
 
 
@@ -46,6 +76,10 @@ class Aggregator:
  def __init__(self,limit=100000):
   self.limit=limit; self.active=collections.OrderedDict(); self.finished=collections.OrderedDict()
   self.hist=collections.Counter(); self.ready=0; self.setup_failed=0; self.relay_failed=0; self.shutdown_failed=0; self.auth_failed=0
+  self.group_setup=collections.defaultdict(collections.Counter)
+  self.group_first_response=collections.defaultdict(collections.Counter)
+  self.group_handshake_wait=collections.defaultdict(collections.Counter)
+  self.dns_fallback_attempts=0; self.dns_fallback_ready=0; self.dns_fallback_failed=0
   self.tracking_gaps=0; self.resources=None
   self.udp_control_failed=0; self.udp_data_failed=0
   self.setup_stages=collections.Counter(); self.setup_reasons=collections.Counter(); self.relay_reasons=collections.Counter(); self.shutdown_reasons=collections.Counter()
@@ -56,15 +90,30 @@ class Aggregator:
   if not ident or kind not in ('ready','failed','closed'): return
   if kind=='ready':
    if ident in self.active or ident in self.finished: return
-   self.ready+=1; self.active[ident]=True
+   group=connection_group(f)
+   self.ready+=1; self.active[ident]=group
    duration=f.get('setup_duration')
-   if isinstance(duration,(int,float)) and math.isfinite(duration) and duration>=0:
-    self.hist[min(60001,math.ceil(duration/1e6))]+=1
+   add_duration(self.hist, duration)
+   group_duration=f.get('foreground_setup_duration') if f.get('component')=='server' else duration
+   add_duration(self.group_setup[group], group_duration)
+   if group[1] in ('miss','fallback'):
+    add_duration(self.group_handshake_wait[group], f.get('handshake_queue_duration'))
+   self.record_dns_fallback(f, ready=True)
    if len(self.active)>self.limit:
     self.active.popitem(last=False); self.tracking_gaps+=1
    return
   if ident in self.finished: return
-  was_ready=ident in self.active; self.active.pop(ident,None)
+  group=self.active.pop(ident,None)
+  was_ready=group is not None
+  if group and group[0]=='tcp':
+   up=f.get('first_up_duration'); down=f.get('first_down_duration')
+   if isinstance(up,(int,float)) and isinstance(down,(int,float)):
+    add_duration(self.group_first_response[group], down-up)
+  if kind=='failed' and not was_ready:
+   self.record_dns_fallback(f, ready=False)
+   group=connection_group(f)
+   if group[1] in ('miss','fallback'):
+    add_duration(self.group_handshake_wait[group], f.get('handshake_queue_duration'))
   self.finished[ident]=True
   while len(self.finished)>self.limit: self.finished.popitem(last=False)
   if kind=='closed': return
@@ -78,6 +127,13 @@ class Aggregator:
   else:
    self.setup_failed+=1; self.setup_stages[stage]+=1; self.setup_reasons[reason]+=1
    if stage=='auth' or (stage=='socks' and reason in ('auth_rejected','auth_limited','auth_protocol')): self.auth_failed+=1
+ def record_dns_fallback(self, fields, ready):
+  attempts=fields.get('dns_fallback_count')
+  if type(attempts) is int and attempts>0:
+   self.dns_fallback_attempts+=attempts
+   if ready: self.dns_fallback_ready+=1
+   else: self.dns_fallback_failed+=1
+
  def snapshot(self):
   attempts=self.ready+self.setup_failed; proxy_attempts=attempts-self.auth_failed
   return dict(ready=self.ready,setup_failed=self.setup_failed,auth_failed=self.auth_failed,relay_failed=self.relay_failed,shutdown_failed=self.shutdown_failed,
@@ -85,6 +141,10 @@ class Aggregator:
    failure_rate=self.setup_failed/attempts if attempts else None,
    proxy_failure_rate=(self.setup_failed-self.auth_failed)/proxy_attempts if proxy_attempts else None,
    setup_failures_by_stage=dict(self.setup_stages),setup_failures_by_reason=dict(self.setup_reasons),relay_failures_by_reason=dict(self.relay_reasons),shutdown_failures_by_reason=dict(self.shutdown_reasons),
+   setup_by_transport_and_pool={'.'.join(k):latency_summary(v) for k,v in sorted(self.group_setup.items())},
+   first_response_by_transport_and_pool={'.'.join(k):latency_summary(v) for k,v in sorted(self.group_first_response.items())},
+   foreground_handshake_wait_by_transport_and_pool={'.'.join(k):latency_summary(v) for k,v in sorted(self.group_handshake_wait.items())},
+   dns_fallback_attempts=self.dns_fallback_attempts,dns_fallback_ready=self.dns_fallback_ready,dns_fallback_failed=self.dns_fallback_failed,
    latency_samples=sum(self.hist.values()),p95_setup_ms=percentile(self.hist,.95),p99_setup_ms=percentile(self.hist,.99),tracking_gaps=self.tracking_gaps)
 
 
@@ -143,6 +203,8 @@ def main():
    finished=now>=end
    summary=dict(row,baseline=baseline,maxima=maxima,start=utc(start),scheduled_end=utc(end),finished=finished,complete=finished and data_complete,
     latency_semantics='successful setup; 1ms rounded-up histogram; 60001 means >60s',
+    grouped_setup_semantics='client total or server foreground; missing fields excluded',
+    first_response_semantics='per-side first down minus first up; completed TCP sessions with both events in order',
     failure_semantics='setup/relay/half-close separate; auth failures included in failure_rate and excluded from proxy_failure_rate')
    tmp=a.output/'summary.tmp'; tmp.write_text(json.dumps(summary,indent=2)); os.replace(tmp,a.output/'summary.json')
    if finished: break

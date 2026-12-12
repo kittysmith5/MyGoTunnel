@@ -30,6 +30,8 @@ type Pool struct {
 	hits, misses, fallbacks uint64
 	lastDemand              time.Time
 	lastShrink              time.Time
+	lastTake                time.Time
+	burstUntil              time.Time
 	idle                    []*Entry
 	filling                 int
 	closed                  bool
@@ -169,6 +171,7 @@ func (p *Pool) nextManageWakeLocked(now time.Time) time.Time {
 	consider(p.nextRetry)
 	if p.opts.AdaptiveIdle {
 		consider(p.demandStart.Add(30 * time.Second))
+		consider(p.burstUntil)
 	}
 
 	// Ordinary excess capacity shrinks after 30 quiet seconds. The explicit
@@ -180,7 +183,7 @@ func (p *Pool) nextManageWakeLocked(now time.Time) time.Time {
 		}
 	}
 	if p.opts.AdaptiveIdle && p.lowDemand {
-		if p.target > max(1, p.opts.IdleSize) {
+		if p.target > p.idleFloorLocked(now) {
 			consider(shrinkAt)
 		}
 	} else {
@@ -374,6 +377,11 @@ func (p *Pool) Take(ctx context.Context) *Entry {
 		if p.demandCount > 2 {
 			p.lowDemand = false
 		}
+		if p.opts.AdaptiveIdle && !p.lastTake.IsZero() && now.Sub(p.lastTake) <= 2*time.Second {
+			p.burstUntil = now.Add(90 * time.Second)
+			p.target = max(p.target, p.idleFloorLocked(now))
+		}
+		p.lastTake = now
 		p.lastDemand = now
 		if (p.opts.IdleSize > 0 || p.opts.AdaptiveIdle) && !p.lowDemand && p.target < p.opts.Size {
 			// Demand restores the normal floor immediately without waiting for
@@ -511,7 +519,7 @@ func (p *Pool) shrinkLocked(now time.Time) {
 	p.updateDemandLocked(now)
 	floor := p.opts.Size
 	if p.opts.AdaptiveIdle && p.lowDemand {
-		floor = max(1, p.opts.IdleSize)
+		floor = p.idleFloorLocked(now)
 	} else if p.opts.IdleSize > 0 && now.Sub(p.lastDemand) >= p.opts.IdleAfter {
 		floor = p.opts.IdleSize
 	}
@@ -534,4 +542,14 @@ func (p *Pool) updateDemandLocked(now time.Time) {
 		p.demandStart = now
 		p.demandCount = 0
 	}
+}
+
+// During a short burst retain a second idle slot, even when the longer demand
+// window still classifies traffic as sparse. Isolated probes retain one slot.
+func (p *Pool) idleFloorLocked(now time.Time) int {
+	floor := max(1, p.opts.IdleSize)
+	if now.Before(p.burstUntil) {
+		floor = max(floor, min(2, p.opts.Size))
+	}
+	return floor
 }

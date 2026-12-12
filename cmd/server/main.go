@@ -373,6 +373,13 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 		}
 	}
 
+	if conn, ok := tunnelConn.(*tls.Conn); ok {
+		state := conn.ConnectionState()
+		if id := tunnel.ConnectionID(state.ExportKeyingMaterial); id != "" {
+			connectionLogger = connectionLogger.With("tunnel_id", id)
+		}
+	}
+
 	if line == "UDP" {
 		if commandACK {
 			if err := acknowledgePrepared(tunnelConn, connectDeadline); err != nil {
@@ -479,7 +486,7 @@ func handleTunnelContextWithLimiter(parent context.Context, tunnelConn net.Conn,
 	if poolOptions != nil && poolOptions.abortContext != nil {
 		abortContext = poolOptions.abortContext
 	}
-	result := relay.CopyBidirectionalObservedContext(abortContext, tunnelConn, reader, targetConn, targetConn, logging.FirstDataObserver(requestLogger))
+	result := relay.CopyBidirectionalTunnelContext(abortContext, tunnelConn, reader, targetConn, targetConn, logging.FirstDataObserver(requestLogger), true)
 	logging.LogTunnelResult(requestLogger, result, startedAt, "tunnel", "target")
 }
 

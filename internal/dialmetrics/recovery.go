@@ -148,10 +148,6 @@ func DialWithOptions(ctx context.Context, dialer *net.Dialer, network, address s
 		if err := contextBudgetError(ctx); err != nil {
 			return nil, total, err
 		}
-		if attempt > 0 {
-			// Each attempt uses a different resolver. The delay used for a
-			// retry against the same resolver only consumes recovery budget here.
-		}
 		current := *dialer
 		if attempt > 0 {
 			strict := 0

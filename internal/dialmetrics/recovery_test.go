@@ -426,3 +426,25 @@ func TestPreparedPolicyDoesNotTrustMutatedPublicOptions(t *testing.T) {
 		t.Fatalf("mutated invalid policy was used: err=%v timings=%+v", err, timing)
 	}
 }
+
+func TestDNSRecoveryStageTimeoutComparison(t *testing.T) {
+	_, port := testTCPListener(t, "tcp4")
+	for _, limit := range []time.Duration{800 * time.Millisecond, 1500 * time.Millisecond} {
+		t.Run(limit.String(), func(t *testing.T) {
+			primary := startTestDNS(t, "silent", nil)
+			fallback := startTestDNS(t, "answer", net.IPv4(127, 0, 0, 1))
+			conn, timings, err := DialWithOptions(context.Background(),
+				&net.Dialer{Resolver: primary.resolver(), Timeout: 4 * time.Second},
+				"tcp4", "compare.alpha.test.:"+port,
+				Options{FallbackServers: []string{fallback.addr}, DNSStageTimeout: limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+			if timings.DNSFallbacks != 1 || timings.DNS < limit-50*time.Millisecond {
+				t.Fatalf("unexpected DNS timings: %+v", timings)
+			}
+			t.Logf("stage limit=%s DNS=%s TCP=%s", limit, timings.DNS, timings.TCP)
+		})
+	}
+}

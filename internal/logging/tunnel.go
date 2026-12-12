@@ -23,6 +23,14 @@ func LogTunnelResult(logger *slog.Logger, result relay.Result, startedAt time.Ti
 		attributes = append(attributes, "first_down_duration", result.BToA.FirstByteDuration)
 	}
 
+	d := result.Tunnel
+	if d.FirstWriteAttempted {
+		attributes = append(attributes, "tunnel_first_write_duration", d.FirstWriteDuration, "tunnel_first_write_bytes", d.FirstWriteBytes, "tunnel_first_write_failed", d.FirstWriteFailed)
+	}
+	if d.TCPInfoAvailable {
+		attributes = append(attributes, "tunnel_tcp_retransmissions", d.Retransmissions, "tunnel_tcp_rtt", d.RTT, "tunnel_tcp_unacked", d.Unacked, "tunnel_tcp_sampled_on_first_read", d.SampledOnFirstRead)
+	}
+
 	if result.Err != nil {
 		phase := result.FailurePhase
 		if phase == "" {

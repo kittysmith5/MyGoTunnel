@@ -39,6 +39,21 @@ class OperationsTest(unittest.TestCase):
   self.assertEqual(row['udp_control_failed'],2);self.assertEqual(row['udp_data_failed'],2)
   self.assertEqual(row['relay_failed'],5);self.assertEqual(row['setup_failed'],0)
   a.consume(messages[0]);self.assertEqual(a.snapshot(),row)
+ def test_observe_groups_foreground_tcp_and_udp(self):
+  import json
+  m=load('observe');a=m.Aggregator()
+  a.consume('2026-12-12 00:00:00.000 INFO S ready id=a pool=hit total=900ms foreground=35ms dns_fallback=1')
+  a.consume('2026-12-12 00:00:01.000 INFO S closed id=a first_up=20ms first_down=100ms')
+  a.consume(json.dumps(dict(msg='ready', component='server', connection_id='b', transport='udp',
+                            pool_connection=False, setup_duration=200000000, foreground_setup_duration=6000000)))
+  a.consume('2026-12-12 00:00:04.000 WARN C failed id=c pool=miss hwait=503ms stage=tcp reason=timeout')
+  row=a.snapshot()
+  self.assertEqual(row['p95_setup_ms'],900)
+  self.assertEqual(row['setup_by_transport_and_pool']['tcp.hit']['p95_ms'],35)
+  self.assertEqual(row['setup_by_transport_and_pool']['udp.miss']['p95_ms'],6)
+  self.assertEqual(row['first_response_by_transport_and_pool']['tcp.hit']['p95_ms'],80)
+  self.assertEqual(row['foreground_handshake_wait_by_transport_and_pool']['tcp.miss']['p95_ms'],503)
+  self.assertEqual(row['dns_fallback_ready'],1)
  def test_histogram_empty_and_tail(self):
   m=load('observe')
   self.assertIsNone(m.percentile({},.99))

@@ -95,3 +95,28 @@ func TestAdaptiveIdleReducesRealRenewalWork(t *testing.T) {
 		})
 	}
 }
+
+func TestTwoNearbyTakesTemporarilyRaiseIdleFloor(t *testing.T) {
+	now := time.Now()
+	p := &Pool{
+		opts:   Options{Size: 4, MaxSize: 16, AdaptiveIdle: true},
+		target: 1, lowDemand: true, demandStart: now, lastShrink: now,
+		wake: make(chan struct{}, 1),
+	}
+	p.Take(context.Background())
+	if p.target != 1 {
+		t.Fatalf("isolated request raised target to %d", p.target)
+	}
+	p.Take(context.Background())
+	if p.target != 2 || !p.lowDemand {
+		t.Fatalf("second request: target=%d lowDemand=%t", p.target, p.lowDemand)
+	}
+	p.shrinkLocked(now.Add(45 * time.Second))
+	if p.target != 2 {
+		t.Fatalf("burst retention shrank early to %d", p.target)
+	}
+	p.shrinkLocked(p.burstUntil.Add(time.Second))
+	if p.target != 1 {
+		t.Fatalf("idle pool did not shrink after burst: %d", p.target)
+	}
+}

@@ -128,7 +128,7 @@ func openRemoteCommand(ctx context.Context, cfg *config.ClientConfig, target str
 		return session, gateErr
 	}
 	defer release()
-	conn, timings, err := utlsconn.DialWithOptions(dialCtx, cfg.RemoteAddr, cfg.SNI, cfg.CertificateFingerprint, utlsconn.Options{SessionCache: cfg.TLSSessionCache})
+	conn, timings, err := utlsconn.DialWithOptions(dialCtx, cfg.RemoteAddr, cfg.SNI, cfg.CertificateFingerprint, utlsconn.Options{SessionCache: cfg.TLSSessionCache, TCPMSS: cfg.TCPMSS})
 	cancel()
 	session.Dial = timings
 	session.Stage = timings.Stage

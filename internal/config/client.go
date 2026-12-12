@@ -31,6 +31,7 @@ type ClientConfig struct {
 	SNI                    string               `json:"sni"`
 	CertificateFingerprint string               `json:"certificate_fingerprint,omitempty"`
 	TrustMode              string               `json:"trust_mode,omitempty"`
+	TCPMSS                 int                  `json:"tcp_mss,omitempty"`
 	TLSSessionCache        bool                 `json:"tls_session_cache,omitempty"`
 	UDPSourcePolicy        string               `json:"udp_source_policy,omitempty"`
 	UDPRelayPortMin        int                  `json:"udp_relay_port_min,omitempty"`
@@ -83,6 +84,9 @@ func LoadClientConfig(path string) (*ClientConfig, error) {
 		if len(a.Username) < 1 || len(a.Username) > 255 || len(a.Password) < 1 || len(a.Password) > 255 || a.ExpiresAt.IsZero() {
 			return nil, fmt.Errorf("invalid previous_socks_auth entry")
 		}
+	}
+	if cfg.TCPMSS != 0 && (cfg.TCPMSS < 536 || cfg.TCPMSS > 1460) {
+		return nil, fmt.Errorf("tcp_mss must be 0 or between 536 and 1460")
 	}
 	if err := validateClient(&cfg); err != nil {
 		return nil, err

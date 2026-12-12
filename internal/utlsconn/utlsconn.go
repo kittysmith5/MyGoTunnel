@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"mygotunnel/internal/dialmetrics"
+	"mygotunnel/internal/tunnel"
 	"net"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ type DialTimings struct {
 
 type Options struct {
 	SessionCache bool
+	TCPMSS       int
 }
 
 func Dial(ctx context.Context, remoteAddr, sni, fingerprint string) (net.Conn, error) {
@@ -59,6 +61,9 @@ func dialWithOptions(ctx context.Context, remoteAddr, sni, fingerprint string, o
 		}
 	}
 	dialer := &net.Dialer{}
+	if options.TCPMSS != 0 {
+		dialer.Control = mssControl(options.TCPMSS)
+	}
 	timings.Stage = "tcp"
 	tcpStarted := time.Now()
 	tcpConn, phases, err := dialmetrics.DialOnce(ctx, dialer, "tcp", remoteAddr)
@@ -164,6 +169,10 @@ func tunnelHelloSpec() (*utls.ClientHelloSpec, error) {
 		switch e := extension.(type) {
 		case *utls.ALPNExtension:
 			e.AlpnProtocols = []string{"http/1.1"}
+		case *utls.RenegotiationInfoExtension:
+			// Keep the extension bytes. Reject post-handshake renegotiation so
+			// the pinned tunnel can export its per-connection diagnostic ID.
+			e.Renegotiation = utls.RenegotiateNever
 		case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
 			continue // HTTP/2 application settings do not belong to this tunnel.
 		}
@@ -171,4 +180,14 @@ func tunnelHelloSpec() (*utls.ClientHelloSpec, error) {
 	}
 	spec.Extensions = extensions
 	return &spec, nil
+}
+
+// ConnectionID identifies one tunnel in logs without changing wire messages.
+func ConnectionID(conn net.Conn) string {
+	c, ok := conn.(*utls.UConn)
+	if !ok {
+		return ""
+	}
+	state := c.ConnectionState()
+	return tunnel.ConnectionID(state.ExportKeyingMaterial)
 }

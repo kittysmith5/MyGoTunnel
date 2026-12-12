@@ -27,6 +27,7 @@ import (
 	"mygotunnel/internal/setupwatch"
 	"mygotunnel/internal/socks5"
 	"mygotunnel/internal/tunnel"
+	"mygotunnel/internal/utlsconn"
 )
 
 const (
@@ -330,6 +331,9 @@ func handleClientWithResourcesAndAuthLimiter(parent context.Context, clientConn 
 	}
 	remoteConn, remoteReader := session.Conn, session.Reader
 	defer remoteConn.Close()
+	if id := utlsconn.ConnectionID(remoteConn); id != "" {
+		requestLogger = requestLogger.With("tunnel_id", id)
+	}
 
 	if err := socks5.Reply(clientConn, 0x00); err != nil {
 		logging.Failure(requestLogger, "reply", err)
@@ -352,6 +356,6 @@ func handleClientWithResourcesAndAuthLimiter(parent context.Context, clientConn 
 	if len(abortContexts) > 0 && abortContexts[0] != nil {
 		abortContext = abortContexts[0]
 	}
-	result := relay.CopyBidirectionalObservedContext(abortContext, clientConn, clientReader, remoteConn, remoteReader, logging.FirstDataObserver(requestLogger))
+	result := relay.CopyBidirectionalTunnelContext(abortContext, clientConn, clientReader, remoteConn, remoteReader, logging.FirstDataObserver(requestLogger), false)
 	logging.LogTunnelResult(requestLogger, result, startedAt, "application", "tunnel")
 }

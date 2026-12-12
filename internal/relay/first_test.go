@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -24,12 +25,12 @@ func TestObservedRelayKeepsPrebufferAndHalfClose(t *testing.T) {
 	events := make(chan string, 4)
 	done := make(chan Result, 1)
 	go func() {
-		done <- CopyBidirectionalObservedContext(context.Background(), a, a, b, reader, func(s string, d time.Duration) {
+		done <- CopyBidirectionalTunnelContext(context.Background(), a, a, b, reader, func(s string, d time.Duration) {
 			if d < 0 {
 				t.Error("negative first data")
 			}
 			events <- s
-		})
+		}, false)
 	}()
 	if _, e := ap.Write([]byte("request")); e != nil {
 		t.Fatal(e)
@@ -50,6 +51,13 @@ func TestObservedRelayKeepsPrebufferAndHalfClose(t *testing.T) {
 	r := waitForResult(t, done)
 	if r.Err != nil || !r.AToB.FirstByteSeen || !r.BToA.FirstByteSeen {
 		t.Fatal(r)
+	}
+	d := r.Tunnel
+	if !d.FirstWriteAttempted || d.FirstWriteBytes != len("request") || d.FirstWriteFailed {
+		t.Fatalf("first TLS write was not measured: %+v", d)
+	}
+	if runtime.GOOS == "linux" && (!d.TCPInfoAvailable || !d.SampledOnFirstRead) {
+		t.Fatalf("first TLS read was not sampled: %+v", d)
 	}
 	if len(events) != 2 {
 		t.Fatal("not exactly two observations", len(events))
